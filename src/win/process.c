@@ -1135,7 +1135,7 @@ int uv_spawn(uv_loop_t* loop,
      * CreateProcess call fail if we're under job control that doesn't allow
      * breakaway.
      */
-    process_flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    process_flags |= CREATE_NEW_PROCESS_GROUP;
     process_flags |= CREATE_SUSPENDED;
   }
 
