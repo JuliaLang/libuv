@@ -190,7 +190,7 @@ void uv__threadpool_cleanup(void) {
 }
 
 
-static void init_threads(void) {
+static void init_once(void) {
   uv_thread_options_t config;
   unsigned int i;
   size_t buflen;
@@ -248,35 +248,6 @@ static void init_threads(void) {
     uv_sem_wait(&sem);
 
   uv_sem_destroy(&sem);
-}
-
-
-#ifndef _WIN32
-static void reset_once(void) {
-  uv_once_t child_once = UV_ONCE_INIT;
-  memcpy(&once, &child_once, sizeof(child_once));
-  /* The worker threads don't exist in the child. Forget them, so that
-   * uv__threadpool_cleanup() doesn't try to join them when the child never
-   * submits work and init_threads() doesn't start from the parent's counts
-   * when it does.
-   */
-  nthreads = 0;
-  idle_threads = 0;
-  slow_io_work_running = 0;
-}
-#endif
-
-
-static void init_once(void) {
-#ifndef _WIN32
-  /* Re-initialize the threadpool after fork.
-   * Note that this discards the global mutex and condition as well
-   * as the work queue.
-   */
-  if (pthread_atfork(NULL, NULL, &reset_once))
-    abort();
-#endif
-  init_threads();
 }
 
 
