@@ -59,9 +59,7 @@ char* uv__strndup(const char* s, size_t n) {
 }
 
 void* uv__malloc(size_t size) {
-  if (size > 0)
-    return uv__allocator.local_malloc(size);
-  return NULL;
+  return uv__allocator.local_malloc(size);
 }
 
 void uv__free(void* ptr) {
@@ -80,10 +78,7 @@ void* uv__calloc(size_t count, size_t size) {
 }
 
 void* uv__realloc(void* ptr, size_t size) {
-  if (size > 0)
-    return uv__allocator.local_realloc(ptr, size);
-  uv__free(ptr);
-  return NULL;
+  return uv__allocator.local_realloc(ptr, size);
 }
 
 void* uv__reallocf(void* ptr, size_t size) {
