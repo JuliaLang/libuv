@@ -78,6 +78,8 @@ extern char** environ;
 # include <sys/param.h>
 # if defined(__FreeBSD__)
 #  include <sys/cpuset.h>
+# endif
+# if defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #  define uv__accept4 accept4
 # endif
 # if defined(__NetBSD__)
@@ -824,7 +826,6 @@ static void uv__run_pending(uv_loop_t* loop) {
   while (!uv__queue_empty(&pq)) {
     q = uv__queue_head(&pq);
     uv__queue_remove(q);
-    uv__queue_init(q);
     w = uv__queue_data(q, uv__io_t, pending_queue);
     uv__io_cb(loop, w, POLLOUT);
   }
@@ -862,8 +863,8 @@ static int maybe_resize(uv_loop_t* loop, unsigned int len) {
   }
 
   nwatchers = next_power_of_two(len + 2) - 2;
-  watchers = uv__reallocf(loop->watchers,
-                          (nwatchers + 2) * sizeof(loop->watchers[0]));
+  watchers = uv__realloc(loop->watchers,
+                         (nwatchers + 2) * sizeof(loop->watchers[0]));
 
   if (watchers == NULL)
     return UV_ENOMEM;
@@ -935,10 +936,10 @@ int uv__io_start(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
   assert(w->fd >= 0);
   assert(w->fd < INT_MAX);
 
-  w->pevents |= events;
   err = maybe_resize(loop, w->fd + 1);
   if (err)
     return err;
+  w->pevents |= events;
 
 #if !defined(__sun)
   /* The event ports backend needs to rearm all file descriptors on each and
@@ -994,7 +995,6 @@ void uv__io_stop(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
 
   if (w->pevents == 0) {
     uv__queue_remove(&w->watcher_queue);
-    uv__queue_init(&w->watcher_queue);
     w->events = 0;
 
     if (w == loop->watchers[w->fd]) {
@@ -1137,17 +1137,15 @@ int uv_getrusage_thread(uv_rusage_t* rusage) {
   kern_return_t kr;
   thread_t thread;
 
-  thread = mach_thread_self();
+  thread = pthread_mach_thread_np(pthread_self());
   count = THREAD_BASIC_INFO_COUNT;
   kr = thread_info(thread,
                    THREAD_BASIC_INFO,
                    (thread_info_t)&info,
                    &count);
 
-  if (kr != KERN_SUCCESS) {
-    mach_port_deallocate(mach_task_self(), thread);
+  if (kr != KERN_SUCCESS)
     return UV_EINVAL;
-  }
 
   memset(rusage, 0, sizeof(*rusage));
 
@@ -1155,8 +1153,6 @@ int uv_getrusage_thread(uv_rusage_t* rusage) {
   rusage->ru_utime.tv_usec = info.user_time.microseconds;
   rusage->ru_stime.tv_sec = info.system_time.seconds;
   rusage->ru_stime.tv_usec = info.system_time.microseconds;
-
-  mach_port_deallocate(mach_task_self(), thread);
 
   return 0;
 
@@ -1170,7 +1166,6 @@ int uv_getrusage_thread(uv_rusage_t* rusage) {
 
 
 int uv__open_cloexec(const char* path, int flags) {
-#if defined(O_CLOEXEC)
   int fd;
 
   fd = open(path, flags | O_CLOEXEC);
@@ -1178,22 +1173,6 @@ int uv__open_cloexec(const char* path, int flags) {
     return UV__ERR(errno);
 
   return fd;
-#else  /* O_CLOEXEC */
-  int err;
-  int fd;
-
-  fd = open(path, flags);
-  if (fd == -1)
-    return UV__ERR(errno);
-
-  err = uv__cloexec(fd, 1);
-  if (err) {
-    uv__close(fd);
-    return err;
-  }
-
-  return fd;
-#endif  /* O_CLOEXEC */
 }
 
 
@@ -1223,28 +1202,29 @@ int uv__slurp(const char* filename, char* buf, size_t len) {
 }
 
 
+/* TODO(bnoordhuis) dup3() exists on macOS 27 but not on older versions. */
 int uv__dup2_cloexec(int oldfd, int newfd) {
-#if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__linux__)
+#if defined(_AIX) || defined(__APPLE__) || defined(__PASE__) || defined(__MVS__)
+ int err;
+ int r;
+
+ r = dup2(oldfd, newfd);  /* Never retry. */
+ if (r == -1)
+   return UV__ERR(errno);
+
+ err = uv__cloexec(newfd, 1);
+ if (err != 0) {
+   uv__close(newfd);
+   return err;
+ }
+
+ return r;
+#else
   int r;
 
   r = dup3(oldfd, newfd, O_CLOEXEC);
   if (r == -1)
     return UV__ERR(errno);
-
-  return r;
-#else
-  int err;
-  int r;
-
-  r = dup2(oldfd, newfd);  /* Never retry. */
-  if (r == -1)
-    return UV__ERR(errno);
-
-  err = uv__cloexec(newfd, 1);
-  if (err != 0) {
-    uv__close(newfd);
-    return err;
-  }
 
   return r;
 #endif
@@ -1320,14 +1300,14 @@ int uv_os_tmpdir(char* buffer, size_t* size) {
 return_buffer:
   len = strlen(buf);
 
-  if (len >= *size) {
-    *size = len + 1;
-    return UV_ENOBUFS;
-  }
-
   /* The returned directory should not have a trailing slash. */
   if (len > 1 && buf[len - 1] == '/') {
     len--;
+  }
+
+  if (len >= *size) {
+    *size = len + 1;
+    return UV_ENOBUFS;
   }
 
   memcpy(buffer, buf, len + 1);
@@ -1543,7 +1523,13 @@ int uv_os_environ(uv_env_item_t** envitems, int* count) {
   *envitems = NULL;
   *count = 0;
 
+  if (environ == NULL)
+    return 0;
+
   for (i = 0; environ[i] != NULL; i++);
+
+  if (i == 0)
+    return 0;
 
   *envitems = uv__calloc(i, sizeof(**envitems));
 

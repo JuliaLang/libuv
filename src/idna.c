@@ -50,8 +50,12 @@ static int32_t uv__wtf8_decode1(const char** input) {
   if ((b3 & 0xC0) != 0x80)
     return -1; /* invalid: not a continuation byte */
   code_point = (code_point << 6) | (b3 & 0x3F);
-  if (b1 <= 0xEF)
-    return 0xFFFF & code_point; /* three-byte character */
+  if (b1 <= 0xEF) {
+    code_point &= 0xFFFF;
+    if (code_point >= 0x800)
+      return code_point; /* three-byte character */
+    return -1; /* invalid: overlong encoding */
+  }
 
   b4 = *++*input;
   if ((b4 & 0xC0) != 0x80)
@@ -59,7 +63,7 @@ static int32_t uv__wtf8_decode1(const char** input) {
   code_point = (code_point << 6) | (b4 & 0x3F);
   if (b1 <= 0xF4) {
     code_point &= 0x1FFFFF;
-    if (code_point <= 0x10FFFF)
+    if (code_point >= 0x10000 && code_point <= 0x10FFFF)
       return code_point; /* four-byte character */
   }
 
@@ -91,7 +95,7 @@ static unsigned uv__utf8_decode1_slow(const char** p,
     }
     /* Fall through. */
   case 2:
-    if (a > 0xDF) {
+    if (a > 0xDF && a < 0xF0) {
       min = 0x800;
       b = 0x80 | (a & 15);
       c = (unsigned char) *(*p)++;
@@ -101,7 +105,7 @@ static unsigned uv__utf8_decode1_slow(const char** p,
     }
     /* Fall through. */
   case 1:
-    if (a > 0xBF) {
+    if (a > 0xBF && a < 0xE0) {
       min = 0x80;
       b = 0x80;
       c = 0x80 | (a & 31);
@@ -111,10 +115,12 @@ static unsigned uv__utf8_decode1_slow(const char** p,
     }
     /* Fall through. */
   case 0:
-    return -1;  /* Invalid continuation byte. */
+    return -1;  /* Invalid continuation byte or truncated sequence. */
   }
 
-  if (0x80 != (0xC0 & (b ^ c ^ d)))
+  if ((b & 0xC0) != 0x80 ||
+      (c & 0xC0) != 0x80 ||
+      (d & 0xC0) != 0x80)
     return -1;  /* Invalid sequence. */
 
   b &= 63;
@@ -492,6 +498,7 @@ int uv_utf16_to_wtf8(const uint16_t* w_source_ptr,
   }
 
   target_end = target + target_len;
+  target_len = 0;
 
   while (target != target_end && w_source_len) {
     code_point = uv__get_surrogate_value(w_source_ptr, w_source_len);

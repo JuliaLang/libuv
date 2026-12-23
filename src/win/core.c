@@ -43,6 +43,12 @@ static void uv__loops_init(void) {
   uv__queue_init(&uv__loops);
 }
 
+
+static void uv__loops_cleanup(void) {
+  uv_mutex_destroy(&uv__loops_lock);
+}
+
+
 static void uv__loops_add(uv_loop_t* loop) {
   uv_mutex_lock(&uv__loops_lock);
   uv__queue_insert_tail(&uv__loops, &loop->loops_queue);
@@ -94,6 +100,38 @@ static void uv__init(void) {
 
   /* Initialize system wakeup detection */
   uv__init_detect_system_wakeup();
+}
+
+
+void uv__once_cleanup(void) {
+  uv_once_t reset = UV_ONCE_INIT;
+  BOOL pending;
+
+  /* Nothing to undo if uv__init() never completed: uv_library_shutdown() can be
+   * called by a process that never used a loop, and the cleanups below would
+   * destroy locks that were never initialized.
+   */
+  if (!InitOnceBeginInitialize(&uv_init_guard_.init_once,
+                               INIT_ONCE_CHECK_ONLY,
+                               &pending,
+                               NULL))
+    return;
+
+  /* Bring down anything with a thread behind it before releasing the objects
+   * those threads use. */
+  uv__console_cleanup();
+  uv__detect_system_wakeup_cleanup();
+  uv__fs_cleanup();
+  uv__util_cleanup();
+  uv__winsock_cleanup();
+  uv__thread_cleanup();
+  uv__loops_cleanup();
+
+  /* Let a later uv_loop_init() build all of this again, rather than leaving it
+   * half torn down, even though calling into libuv after
+   * uv_library_shutdown() is documented as not supported.
+   */
+  uv_init_guard_ = reset;
 }
 
 

@@ -32,103 +32,11 @@
 
 #if defined(_WIN32)
 # include <malloc.h> /* malloc */
+#elif defined(UV_FREERTOS)
+# include "task.h"  /* vTaskDelay() */
 #else
-# include <net/if.h> /* if_nametoindex */
 # include <sched.h>  /* sched_yield() */
-# include <sys/un.h> /* AF_UNIX, sockaddr_un */
 #endif
-
-
-typedef struct {
-  uv_malloc_func local_malloc;
-  uv_realloc_func local_realloc;
-  uv_calloc_func local_calloc;
-  uv_free_func local_free;
-} uv__allocator_t;
-
-static uv__allocator_t uv__allocator = {
-  malloc,
-  realloc,
-  calloc,
-  free,
-};
-
-char* uv__strdup(const char* s) {
-  size_t len = strlen(s) + 1;
-  char* m = uv__malloc(len);
-  if (m == NULL)
-    return NULL;
-  return memcpy(m, s, len);
-}
-
-char* uv__strndup(const char* s, size_t n) {
-  char* m;
-  size_t len = strlen(s);
-  if (n < len)
-    len = n;
-  m = uv__malloc(len + 1);
-  if (m == NULL)
-    return NULL;
-  m[len] = '\0';
-  return memcpy(m, s, len);
-}
-
-void* uv__malloc(size_t size) {
-  if (size > 0)
-    return uv__allocator.local_malloc(size);
-  return NULL;
-}
-
-void uv__free(void* ptr) {
-  int saved_errno;
-
-  /* Libuv expects that free() does not clobber errno.  The system allocator
-   * honors that assumption but custom allocators may not be so careful.
-   */
-  saved_errno = errno;
-  uv__allocator.local_free(ptr);
-  errno = saved_errno;
-}
-
-void* uv__calloc(size_t count, size_t size) {
-  return uv__allocator.local_calloc(count, size);
-}
-
-void* uv__realloc(void* ptr, size_t size) {
-  if (size > 0)
-    return uv__allocator.local_realloc(ptr, size);
-  uv__free(ptr);
-  return NULL;
-}
-
-void* uv__reallocf(void* ptr, size_t size) {
-  void* newptr;
-
-  newptr = uv__realloc(ptr, size);
-  if (newptr == NULL)
-    if (size > 0)
-      uv__free(ptr);
-
-  return newptr;
-}
-
-int uv_replace_allocator(uv_malloc_func malloc_func,
-                         uv_realloc_func realloc_func,
-                         uv_calloc_func calloc_func,
-                         uv_free_func free_func) {
-  if (malloc_func == NULL || realloc_func == NULL ||
-      calloc_func == NULL || free_func == NULL) {
-    return UV_EINVAL;
-  }
-
-  uv__allocator.local_malloc = malloc_func;
-  uv__allocator.local_realloc = realloc_func;
-  uv__allocator.local_calloc = calloc_func;
-  uv__allocator.local_free = free_func;
-
-  return 0;
-}
-
 
 void uv_os_free_passwd(uv_passwd_t* pwd) {
   if (pwd == NULL)
@@ -253,331 +161,6 @@ const char* uv_strerror(int err) {
 #undef UV_STRERROR_GEN
 
 
-int uv_ip4_addr(const char* ip, int port, struct sockaddr_in* addr) {
-  memset(addr, 0, sizeof(*addr));
-  addr->sin_family = AF_INET;
-  addr->sin_port = htons(port);
-#ifdef SIN6_LEN
-  addr->sin_len = sizeof(*addr);
-#endif
-  return uv_inet_pton(AF_INET, ip, &(addr->sin_addr.s_addr));
-}
-
-
-int uv_ip6_addr(const char* ip, int port, struct sockaddr_in6* addr) {
-  /* INET6_ADDRSTRLEN is needed for a full IPv4-mapped IPv6 address
-   * for the given platform plus a NUL byte. In posix this is defined to be 46.
-   * On Windows this buffer needs 65 bytes for additional optional
-   * formatting marks that may be present. */
-  char address_part[INET6_ADDRSTRLEN];
-  size_t address_part_size;
-  const char* zone_index;
-
-  memset(addr, 0, sizeof(*addr));
-  addr->sin6_family = AF_INET6;
-  addr->sin6_port = htons(port);
-#ifdef SIN6_LEN
-  addr->sin6_len = sizeof(*addr);
-#endif
-
-  zone_index = strchr(ip, '%');
-  if (zone_index != NULL) {
-    address_part_size = zone_index - ip;
-    if (address_part_size >= sizeof(address_part))
-      address_part_size = sizeof(address_part) - 1;
-
-    memcpy(address_part, ip, address_part_size);
-    address_part[address_part_size] = '\0';
-    ip = address_part;
-
-    zone_index++; /* skip '%' */
-#ifdef _WIN32
-    /* NOTE: unknown interfaces are silently ignored on Windows */
-    addr->sin6_scope_id = atoi(zone_index);
-#else
-    addr->sin6_scope_id = if_nametoindex(zone_index);
-
-    if (addr->sin6_scope_id == 0)
-      return -errno;
-#endif
-  }
-
-  return uv_inet_pton(AF_INET6, ip, &addr->sin6_addr);
-}
-
-
-int uv_ip4_name(const struct sockaddr_in* src, char* dst, size_t size) {
-  return uv_inet_ntop(AF_INET, &src->sin_addr, dst, size);
-}
-
-
-int uv_ip6_name(const struct sockaddr_in6* src, char* dst, size_t size) {
-  return uv_inet_ntop(AF_INET6, &src->sin6_addr, dst, size);
-}
-
-
-int uv_ip_name(const struct sockaddr *src, char *dst, size_t size) {
-  switch (src->sa_family) {
-  case AF_INET:
-    return uv_inet_ntop(AF_INET, &((struct sockaddr_in *)src)->sin_addr,
-                        dst, size);
-  case AF_INET6:
-    return uv_inet_ntop(AF_INET6, &((struct sockaddr_in6 *)src)->sin6_addr,
-                        dst, size);
-  default:
-    return UV_EAFNOSUPPORT;
-  }
-}
-
-
-int uv_tcp_bind(uv_tcp_t* handle,
-                const struct sockaddr* addr,
-                unsigned int flags) {
-  unsigned int addrlen;
-
-  if (handle->type != UV_TCP)
-    return UV_EINVAL;
-  if (uv__is_closing(handle)) {
-    return UV_EINVAL;
-  }
-  if (addr->sa_family == AF_INET)
-    addrlen = sizeof(struct sockaddr_in);
-  else if (addr->sa_family == AF_INET6)
-    addrlen = sizeof(struct sockaddr_in6);
-  else
-    return UV_EINVAL;
-
-  return uv__tcp_bind(handle, addr, addrlen, flags);
-}
-
-
-int uv_udp_init_ex(uv_loop_t* loop, uv_udp_t* handle, unsigned flags) {
-  unsigned extra_flags;
-  int domain;
-  int rc;
-
-  /* Use the lower 8 bits for the domain. */
-  domain = flags & 0xFF;
-  if (domain != AF_INET && domain != AF_INET6 && domain != AF_UNSPEC)
-    return UV_EINVAL;
-
-  /* Use the higher bits for extra flags. */
-  extra_flags = flags & ~0xFF;
-  if (extra_flags & ~UV_UDP_RECVMMSG)
-    return UV_EINVAL;
-
-  rc = uv__udp_init_ex(loop, handle, flags, domain);
-
-  if (rc == 0)
-    if (extra_flags & UV_UDP_RECVMMSG)
-      handle->flags |= UV_HANDLE_UDP_RECVMMSG;
-
-  return rc;
-}
-
-
-int uv_udp_init(uv_loop_t* loop, uv_udp_t* handle) {
-  return uv_udp_init_ex(loop, handle, AF_UNSPEC);
-}
-
-
-int uv_udp_bind(uv_udp_t* handle,
-                const struct sockaddr* addr,
-                unsigned int flags) {
-  unsigned int addrlen;
-
-  if (handle->type != UV_UDP)
-    return UV_EINVAL;
-
-  if (addr->sa_family == AF_INET)
-    addrlen = sizeof(struct sockaddr_in);
-  else if (addr->sa_family == AF_INET6)
-    addrlen = sizeof(struct sockaddr_in6);
-  else
-    return UV_EINVAL;
-
-  return uv__udp_bind(handle, addr, addrlen, flags);
-}
-
-
-int uv_tcp_connect(uv_connect_t* req,
-                   uv_tcp_t* handle,
-                   const struct sockaddr* addr,
-                   uv_connect_cb cb) {
-  unsigned int addrlen;
-
-  if (handle->type != UV_TCP)
-    return UV_EINVAL;
-
-  if (addr->sa_family == AF_INET)
-    addrlen = sizeof(struct sockaddr_in);
-  else if (addr->sa_family == AF_INET6)
-    addrlen = sizeof(struct sockaddr_in6);
-  else
-    return UV_EINVAL;
-
-  return uv__tcp_connect(req, handle, addr, addrlen, cb);
-}
-
-
-int uv_udp_connect(uv_udp_t* handle, const struct sockaddr* addr) {
-  unsigned int addrlen;
-
-  if (handle->type != UV_UDP)
-    return UV_EINVAL;
-
-  /* Disconnect the handle */
-  if (addr == NULL) {
-    if (!(handle->flags & UV_HANDLE_UDP_CONNECTED))
-      return UV_ENOTCONN;
-
-    return uv__udp_disconnect(handle);
-  }
-
-  if (addr->sa_family == AF_INET)
-    addrlen = sizeof(struct sockaddr_in);
-  else if (addr->sa_family == AF_INET6)
-    addrlen = sizeof(struct sockaddr_in6);
-  else
-    return UV_EINVAL;
-
-  if (handle->flags & UV_HANDLE_UDP_CONNECTED)
-    return UV_EISCONN;
-
-  return uv__udp_connect(handle, addr, addrlen);
-}
-
-
-int uv__udp_is_connected(uv_udp_t* handle) {
-  struct sockaddr_storage addr;
-  int addrlen;
-  if (handle->type != UV_UDP)
-    return 0;
-
-  addrlen = sizeof(addr);
-  if (uv_udp_getpeername(handle, (struct sockaddr*) &addr, &addrlen) != 0)
-    return 0;
-
-  return addrlen > 0;
-}
-
-
-int uv__udp_check_before_send(uv_udp_t* handle,
-                              const uv_buf_t bufs[],
-                              unsigned int nbufs,
-                              const struct sockaddr* addr) {
-  unsigned int addrlen;
-
-  if (handle->type != UV_UDP)
-    return UV_EINVAL;
-
-  if (addr != NULL && (handle->flags & UV_HANDLE_UDP_CONNECTED))
-    return UV_EISCONN;
-
-  if (addr == NULL && !(handle->flags & UV_HANDLE_UDP_CONNECTED))
-    return UV_EDESTADDRREQ;
-
-  if (addr != NULL) {
-    if (addr->sa_family == AF_INET)
-      addrlen = sizeof(struct sockaddr_in);
-    else if (addr->sa_family == AF_INET6)
-      addrlen = sizeof(struct sockaddr_in6);
-#if defined(AF_UNIX) && !defined(_WIN32)
-    else if (addr->sa_family == AF_UNIX)
-      addrlen = sizeof(struct sockaddr_un);
-#endif
-    else
-      return UV_EINVAL;
-  } else {
-    addrlen = 0;
-  }
-
-  if (nbufs < 1 || nbufs > 1024 * 1024)
-    return UV_EINVAL;
-
-  if (uv__count_bufs(bufs, nbufs) > UV__IO_MAX_BYTES)
-    return UV_EINVAL;
-
-  return addrlen;
-}
-
-
-int uv_udp_send(uv_udp_send_t* req,
-                uv_udp_t* handle,
-                const uv_buf_t bufs[],
-                unsigned int nbufs,
-                const struct sockaddr* addr,
-                uv_udp_send_cb send_cb) {
-  int addrlen;
-
-  addrlen = uv__udp_check_before_send(handle, bufs, nbufs, addr);
-  if (addrlen < 0)
-    return addrlen;
-
-  return uv__udp_send(req, handle, bufs, nbufs, addr, addrlen, send_cb);
-}
-
-
-int uv_udp_try_send(uv_udp_t* handle,
-                    const uv_buf_t bufs[],
-                    unsigned int nbufs,
-                    const struct sockaddr* addr) {
-  int addrlen;
-
-  addrlen = uv__udp_check_before_send(handle, bufs, nbufs, addr);
-  if (addrlen < 0)
-    return addrlen;
-
-  return uv__udp_try_send(handle, bufs, nbufs, addr, addrlen);
-}
-
-
-int uv_udp_try_send2(uv_udp_t* handle,
-                     unsigned int count,
-                     uv_buf_t* bufs[/*count*/],
-                     unsigned int nbufs[/*count*/],
-                     struct sockaddr* addrs[/*count*/],
-                     unsigned int flags) {
-  unsigned int i;
-  int addrlen;
-
-  if (count < 1)
-    return UV_EINVAL;
-
-  if (flags != 0)
-    return UV_EINVAL;
-
-  for (i = 0; i < count; i++) {
-    addrlen = uv__udp_check_before_send(handle, bufs[i], nbufs[i], addrs[i]);
-    if (addrlen < 0)
-      return addrlen;
-  }
-
-  if (handle->send_queue_count > 0)
-    return UV_EAGAIN;
-
-  return uv__udp_try_send2(handle, count, bufs, nbufs, addrs);
-}
-
-
-int uv_udp_recv_start(uv_udp_t* handle,
-                      uv_alloc_cb alloc_cb,
-                      uv_udp_recv_cb recv_cb) {
-  if (handle->type != UV_UDP || alloc_cb == NULL || recv_cb == NULL)
-    return UV_EINVAL;
-  else
-    return uv__udp_recv_start(handle, alloc_cb, recv_cb);
-}
-
-
-int uv_udp_recv_stop(uv_udp_t* handle) {
-  if (handle->type != UV_UDP)
-    return UV_EINVAL;
-  else
-    return uv__udp_recv_stop(handle);
-}
-
-
 void uv_walk(uv_loop_t* loop, uv_walk_cb walk_cb, void* arg) {
   struct uv__queue queue;
   struct uv__queue* q;
@@ -687,14 +270,6 @@ size_t uv__count_bufs(const uv_buf_t bufs[], unsigned int nbufs) {
   return bytes;
 }
 
-int uv_recv_buffer_size(uv_handle_t* handle, int* value) {
-  return uv__socket_sockopt(handle, SO_RCVBUF, value);
-}
-
-int uv_send_buffer_size(uv_handle_t* handle, int *value) {
-  return uv__socket_sockopt(handle, SO_SNDBUF, value);
-}
-
 int uv_fs_event_getpath(uv_fs_event_t* handle, char* buffer, size_t* size) {
   size_t required_len;
 
@@ -718,147 +293,6 @@ int uv_fs_event_getpath(uv_fs_event_t* handle, char* buffer, size_t* size) {
 
   return 0;
 }
-
-/* The windows implementation does not have the same structure layout as
- * the unix implementation (nbufs is not directly inside req but is
- * contained in a nested union/struct) so this function locates it.
-*/
-static unsigned int* uv__get_nbufs(uv_fs_t* req) {
-#ifdef _WIN32
-  return &req->fs.info.nbufs;
-#else
-  return &req->nbufs;
-#endif
-}
-
-/* uv_fs_scandir() uses the system allocator to allocate memory on non-Windows
- * systems. So, the memory should be released using free(). On Windows,
- * uv__malloc() is used, so use uv__free() to free memory.
-*/
-#ifdef _WIN32
-# define uv__fs_scandir_free uv__free
-#else
-# define uv__fs_scandir_free free
-#endif
-
-void uv__fs_scandir_cleanup(uv_fs_t* req) {
-  uv__dirent_t** dents;
-  unsigned int* nbufs;
-  unsigned int i;
-  unsigned int n;
-
-  if (req->result >= 0) {
-    dents = req->ptr;
-    nbufs = uv__get_nbufs(req);
-
-    i = 0;
-    if (*nbufs > 0)
-      i = *nbufs - 1;
-
-    n = (unsigned int) req->result;
-    for (; i < n; i++)
-      uv__fs_scandir_free(dents[i]);
-  }
-
-  uv__fs_scandir_free(req->ptr);
-  req->ptr = NULL;
-}
-
-
-int uv_fs_scandir_next(uv_fs_t* req, uv_dirent_t* ent) {
-  uv__dirent_t** dents;
-  uv__dirent_t* dent;
-  unsigned int* nbufs;
-
-  /* Check to see if req passed */
-  if (req->result < 0)
-    return req->result;
-
-  /* Ptr will be null if req was canceled or no files found */
-  if (!req->ptr)
-    return UV_EOF;
-
-  nbufs = uv__get_nbufs(req);
-  assert(nbufs);
-
-  dents = req->ptr;
-
-  /* Free previous entity */
-  if (*nbufs > 0)
-    uv__fs_scandir_free(dents[*nbufs - 1]);
-
-  /* End was already reached */
-  if (*nbufs == (unsigned int) req->result) {
-    uv__fs_scandir_free(dents);
-    req->ptr = NULL;
-    return UV_EOF;
-  }
-
-  dent = dents[(*nbufs)++];
-
-  ent->name = dent->d_name;
-  ent->type = uv__fs_get_dirent_type(dent);
-
-  return 0;
-}
-
-uv_dirent_type_t uv__fs_get_dirent_type(uv__dirent_t* dent) {
-  uv_dirent_type_t type;
-
-#ifdef HAVE_DIRENT_TYPES
-  switch (dent->d_type) {
-    case UV__DT_DIR:
-      type = UV_DIRENT_DIR;
-      break;
-    case UV__DT_FILE:
-      type = UV_DIRENT_FILE;
-      break;
-    case UV__DT_LINK:
-      type = UV_DIRENT_LINK;
-      break;
-    case UV__DT_FIFO:
-      type = UV_DIRENT_FIFO;
-      break;
-    case UV__DT_SOCKET:
-      type = UV_DIRENT_SOCKET;
-      break;
-    case UV__DT_CHAR:
-      type = UV_DIRENT_CHAR;
-      break;
-    case UV__DT_BLOCK:
-      type = UV_DIRENT_BLOCK;
-      break;
-    default:
-      type = UV_DIRENT_UNKNOWN;
-  }
-#else
-  type = UV_DIRENT_UNKNOWN;
-#endif
-
-  return type;
-}
-
-void uv__fs_readdir_cleanup(uv_fs_t* req) {
-  uv_dir_t* dir;
-  uv_dirent_t* dirents;
-  int i;
-
-  if (req->ptr == NULL)
-    return;
-
-  dir = req->ptr;
-  dirents = dir->dirents;
-  req->ptr = NULL;
-
-  if (dirents == NULL)
-    return;
-
-  for (i = 0; i < req->result; ++i) {
-    uv__free((char*) dirents[i].name);
-    dirents[i].name = NULL;
-  }
-}
-
 
 int uv_loop_configure(uv_loop_t* loop, uv_loop_option option, ...) {
   va_list ap;
@@ -933,8 +367,9 @@ static void uv__cpu_relax(void) {
  * and the uv_async_cb invocation sequentially consistent — all accesses
  * (reads and writes) before uv_async_send are visible to the callback.
  *
- * uv__pending_load and uv__pending_fetch_add are relaxed; they touch only the
- * busy counter and need not participate in that ordering. */
+ * uv__pending_fetch_add (busy counter decrement) is a release and
+ * uv__pending_load (busy counter poll) is an acquire, so the sender's wakeup
+ * happens-before uv__async_stop tears down the wakeup fd. */
 #ifdef _MSC_VER
 
 static int uv__pending_cas(int* p, int* expected, int desired) {
@@ -945,7 +380,7 @@ static int uv__pending_cas(int* p, int* expected, int desired) {
   return 0;
 }
 
-#define uv__pending_load(p)       ((int) *(volatile int*)(p))
+#define uv__pending_load(p)       ((int) ReadAcquire((LONG const volatile*)(p)))
 #define uv__pending_fetch_add(p, v) \
   ((void) InterlockedExchangeAdd((LONG volatile*)(p), (LONG)(v)))
 #define uv__pending_fetch_or(p, v) \
@@ -958,9 +393,9 @@ static int uv__pending_cas(int* p, int* expected, int desired) {
 }
 
 #define uv__pending_load(p) \
-  atomic_load_explicit((_Atomic int*)(p), memory_order_relaxed)
+  atomic_load_explicit((_Atomic int*)(p), memory_order_acquire)
 #define uv__pending_fetch_add(p, v) \
-  ((void) atomic_fetch_add_explicit((_Atomic int*)(p), (v), memory_order_relaxed))
+  ((void) atomic_fetch_add_explicit((_Atomic int*)(p), (v), memory_order_release))
 #define uv__pending_fetch_or(p, v) \
   ((int) atomic_fetch_or((_Atomic int*)(p), (v)))
 
@@ -1018,6 +453,8 @@ int uv__async_spin(uv_async_t* handle) {
      */
 #ifdef _WIN32
     SwitchToThread();
+#elif defined(UV_FREERTOS)
+    vTaskDelay(1);  /* taskYIELD() doesn't run lower priority tasks. */
 #else
     sched_yield();
 #endif
@@ -1148,6 +585,11 @@ void uv_library_shutdown(void) {
 #else
   uv__threadpool_cleanup();
 #endif
+#ifdef _WIN32
+  /* Last: the threadpool above is joined by now, so nothing is left that could
+   * still be using the process-wide state this releases. */
+  uv__once_cleanup();
+#endif
 }
 
 
@@ -1168,9 +610,8 @@ void uv__metrics_update_idle_time(uv_loop_t* loop) {
   if (loop_metrics->provider_entry_time == 0)
     return;
 
-  exit_time = uv_hrtime();
-
   uv_mutex_lock(&loop_metrics->lock);
+  exit_time = uv_hrtime();
   entry_time = loop_metrics->provider_entry_time;
   loop_metrics->provider_entry_time = 0;
   loop_metrics->provider_idle_time += exit_time - entry_time;
@@ -1211,10 +652,10 @@ uint64_t uv_metrics_idle_time(uv_loop_t* loop) {
   uv_mutex_lock(&loop_metrics->lock);
   idle_time = loop_metrics->provider_idle_time;
   entry_time = loop_metrics->provider_entry_time;
-  uv_mutex_unlock(&loop_metrics->lock);
-
-  if (entry_time > 0)
+  if (entry_time > 0) {
     idle_time += uv_hrtime() - entry_time;
+  }
+  uv_mutex_unlock(&loop_metrics->lock);
   return idle_time;
 }
 

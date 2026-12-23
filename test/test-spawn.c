@@ -36,6 +36,7 @@
 # define putenv _putenv
 # define close _close
 #else
+# include <limits.h>
 # include <unistd.h>
 # include <sys/wait.h>
 # include <sched.h>
@@ -235,6 +236,190 @@ TEST_IMPL(spawn_fails_check_for_waitpid_cleanup) {
   MAKE_VALGRIND_HAPPY(uv_default_loop());
   return 0;
 }
+
+
+/* Failing to open a later stdio stream must close each previously created pipe
+ * descriptor exactly once. uv_spawn() aborts if it finds that a descriptor was
+ * already closed. */
+TEST_IMPL(spawn_fails_open_stream) {
+  uv_loop_t* loop;
+  uv_pipe_t pipe;
+  uv_pipe_t busy_pipe;
+  uv_stdio_container_t stdio[2];
+  int busy_fds[2];
+
+  loop = uv_default_loop();
+  ASSERT_OK(uv_pipe(busy_fds, 0, 0));
+  ASSERT_OK(uv_pipe_init(loop, &busy_pipe, 0));
+  ASSERT_OK(uv_pipe_open(&busy_pipe, busy_fds[0]));
+
+  init_process_options("", fail_cb);
+  options.file = options.args[0] =
+      "/nonexistent/program-that-had-better-not-exist";
+  stdio[0].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+  stdio[0].data.stream = (uv_stream_t*) &pipe;
+  stdio[1].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+  stdio[1].data.stream = (uv_stream_t*) &busy_pipe;
+  options.stdio = stdio;
+  options.stdio_count = 2;
+
+  ASSERT_OK(uv_pipe_init(loop, &pipe, 0));
+  ASSERT_EQ(UV_EBUSY, uv_spawn(loop, &process, &options));
+  uv_close((uv_handle_t*) &process, NULL);
+  uv_close((uv_handle_t*) &pipe, NULL);
+  ASSERT_OK(uv_run(loop, UV_RUN_DEFAULT));
+
+  /* uv__stream_close() does not close fds <= STDERR_FILENO, so check that
+   * uv_spawn() does not leak the pipe when it is assigned such an fd. */
+  ASSERT_OK(close(STDIN_FILENO));
+  ASSERT_OK(uv_pipe_init(loop, &pipe, 0));
+  ASSERT_EQ(UV_EBUSY, uv_spawn(loop, &process, &options));
+  ASSERT_EQ(-1, fcntl(STDIN_FILENO, F_GETFD));
+  ASSERT_EQ(EBADF, errno);
+  uv_close((uv_handle_t*) &process, NULL);
+  uv_close((uv_handle_t*) &pipe, NULL);
+  uv_close((uv_handle_t*) &busy_pipe, NULL);
+  ASSERT_OK(uv_run(loop, UV_RUN_DEFAULT));
+  ASSERT_OK(close(busy_fds[1]));
+
+  MAKE_VALGRIND_HAPPY(loop);
+  return 0;
+}
+
+
+static void count_handle_cb(uv_handle_t* handle, void* arg) {
+  (*(int*) arg)++;
+}
+
+
+/* A spawn that fails while it sets up the child's stdio leaves the process
+ * handle in the loop's handle queue, so that uv_close(), which is required
+ * after a failed spawn too, takes it off exactly once, also with handles
+ * initialized before and after it. */
+TEST_IMPL(spawn_fails_stdio_close) {
+  uv_loop_t* loop;
+  uv_timer_t before;
+  uv_timer_t after;
+  uv_tcp_t not_a_pipe;
+  uv_stdio_container_t stdio[2];
+  int walked;
+
+  loop = uv_default_loop();
+  ASSERT_OK(uv_timer_init(loop, &before));
+  ASSERT_OK(uv_tcp_init(loop, &not_a_pipe));
+
+  init_process_options("", fail_cb);
+  options.stdio = stdio;
+  options.stdio[0].flags = UV_IGNORE;
+  options.stdio[1].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+  options.stdio[1].data.stream = (uv_stream_t*) &not_a_pipe;
+  options.stdio_count = 2;
+
+  ASSERT_EQ(UV_EINVAL, uv_spawn(loop, &process, &options));
+  uv_close((uv_handle_t*) &process, NULL);
+  ASSERT_OK(uv_timer_init(loop, &after));
+  uv_close((uv_handle_t*) &not_a_pipe, NULL);
+  ASSERT_OK(uv_run(loop, UV_RUN_DEFAULT));
+
+  walked = 0;
+  uv_walk(loop, count_handle_cb, &walked);
+  ASSERT_EQ(2, walked);
+
+  uv_close((uv_handle_t*) &before, NULL);
+  uv_close((uv_handle_t*) &after, NULL);
+  ASSERT_OK(uv_run(loop, UV_RUN_DEFAULT));
+
+  MAKE_VALGRIND_HAPPY(loop);
+  return 0;
+}
+
+
+/* When every PATH entry is at least PATH_MAX bytes long, uv_spawn() must
+ * return a negative error code rather than a positive value. */
+TEST_IMPL(spawn_fails_long_path_entry) {
+  char* env[2];
+  char* path;
+  size_t path_len;
+  int r;
+
+#ifdef PATH_MAX
+  path_len = PATH_MAX;
+#else
+  path_len = 8192;
+#endif
+
+  /* Room for "PATH=" + <path_len> + ":" + <path_len + 1> + NUL. */
+  path = malloc(5 + path_len + 1 + (path_len + 1) + 1);
+  ASSERT_NOT_NULL(path);
+
+  /* Single PATH entry of length PATH_MAX. */
+  memcpy(path, "PATH=", 5);
+  memset(path + 5, 'a', path_len);
+  path[5 + path_len] = '\0';
+
+  env[0] = path;
+  env[1] = NULL;
+
+  init_process_options("", fail_cb);
+  options.file = options.args[0] = "program-that-had-better-not-exist";
+  options.env = env;
+
+  /* uv__spawn_resolve_and_spawn() skips entries >= PATH_MAX and returns
+   * UV_ENOENT; the fork()/execvp() fallback may return UV_ENAMETOOLONG. */
+  r = uv_spawn(uv_default_loop(), &process, &options);
+  ASSERT_LT(r, 0);
+  ASSERT(r == UV_ENOENT || r == UV_ENAMETOOLONG);
+  ASSERT_OK(uv_is_active((uv_handle_t*) &process));
+  uv_close((uv_handle_t*) &process, NULL);
+  ASSERT_OK(uv_run(uv_default_loop(), UV_RUN_DEFAULT));
+
+  /* Multiple PATH entries, all >= PATH_MAX. */
+  path[5 + path_len] = ':';
+  memset(path + 5 + path_len + 1, 'a', path_len + 1);
+  path[5 + path_len * 2 + 2] = '\0';
+
+  r = uv_spawn(uv_default_loop(), &process, &options);
+  ASSERT_LT(r, 0);
+  ASSERT(r == UV_ENOENT || r == UV_ENAMETOOLONG);
+  ASSERT_OK(uv_is_active((uv_handle_t*) &process));
+  uv_close((uv_handle_t*) &process, NULL);
+  ASSERT_OK(uv_run(uv_default_loop(), UV_RUN_DEFAULT));
+
+  free(path);
+  MAKE_VALGRIND_HAPPY(uv_default_loop());
+  return 0;
+}
+
+
+/* PATH entries that don't exist (ENOENT) or aren't directories (ENOTDIR)
+ * are skipped and the lookup carries on with the next entry. */
+TEST_IMPL(spawn_path_skips_missing_entries) {
+  char path[3 * 1024 + 64];
+  char* file;
+  size_t dir_len;
+
+  init_process_options("spawn_helper1", exit_cb);
+  file = strrchr(exepath, '/');
+  ASSERT_NOT_NULL(file);
+  file++;
+  dir_len = file - exepath - 1;
+
+  /* The executable itself as a PATH entry gives ENOTDIR. */
+  snprintf(path, sizeof(path), "/nonexistent-uv-path-entry:%s:%.*s",
+           exepath, (int) dir_len, exepath);
+  ASSERT_OK(uv_os_setenv("PATH", path));
+
+  options.file = options.args[0] = file;
+
+  ASSERT_OK(uv_spawn(uv_default_loop(), &process, &options));
+  ASSERT_OK(uv_run(uv_default_loop(), UV_RUN_DEFAULT));
+
+  ASSERT_EQ(1, exit_cb_called);
+  ASSERT_EQ(1, close_cb_called);
+
+  MAKE_VALGRIND_HAPPY(uv_default_loop());
+  return 0;
+}
 #endif
 
 
@@ -284,6 +469,37 @@ TEST_IMPL(spawn_exit_code) {
   MAKE_VALGRIND_HAPPY(uv_default_loop());
   return 0;
 }
+
+
+#if defined(__sun) && !defined(__illumos__)
+static void shell_exit_cb(uv_process_t* process,
+                          int64_t exit_status,
+                          int term_signal) {
+  exit_cb_called++;
+  ASSERT_EQ(127, exit_status);
+  ASSERT_OK(term_signal);
+  uv_close((uv_handle_t*) process, close_cb);
+}
+
+
+TEST_IMPL(spawn_shell_command_not_found) {
+  char* shell_args[] = {
+    "/bin/sh", "-c", "./libuv-spawn-missing-dir/command", NULL
+  };
+
+  options.file = shell_args[0];
+  options.args = shell_args;
+  options.exit_cb = shell_exit_cb;
+
+  ASSERT_OK(uv_spawn(uv_default_loop(), &process, &options));
+  ASSERT_OK(uv_run(uv_default_loop(), UV_RUN_DEFAULT));
+  ASSERT_EQ(1, exit_cb_called);
+  ASSERT_EQ(1, close_cb_called);
+
+  MAKE_VALGRIND_HAPPY(uv_default_loop());
+  return 0;
+}
+#endif
 
 
 TEST_IMPL(spawn_stdout) {
@@ -760,6 +976,198 @@ TEST_IMPL(spawn_stdio_greater_than_3) {
   MAKE_VALGRIND_HAPPY(uv_default_loop());
   return 0;
 }
+
+
+TEST_IMPL(spawn_high_fds) {
+#ifndef _WIN32
+  struct rlimit rl;
+  int dev_null_fd;
+  int high_fd;
+  int r;
+  uv_stdio_container_t stdio[1];
+
+  /* Apple's userland posix_spawn_file_actions_add* functions reject valid
+   * file descriptors >= OPEN_MAX (10240) with EBADF before reaching the
+   * kernel, regardless of RLIMIT_NOFILE. Use dup2 to acquire a high file
+   * descriptor >= 10240 without allocating thousands of descriptors. */
+  if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+    RETURN_SKIP("Failed to get RLIMIT_NOFILE");
+
+  if (rl.rlim_cur < 10241) {
+    rl.rlim_cur = 10241;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+      RETURN_SKIP("RLIMIT_NOFILE limit is below 10240 and cannot be raised.");
+  }
+
+  dev_null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(dev_null_fd, 0);
+
+  high_fd = dup2(dev_null_fd, 10240);
+  close(dev_null_fd);
+  if (high_fd < 0)
+    RETURN_SKIP("Failed to dup2 descriptor to 10240.");
+
+  init_process_options("spawn_helper1", exit_cb);
+  stdio[0].flags = UV_INHERIT_FD;
+  stdio[0].data.file = high_fd;
+  options.stdio = stdio;
+  options.stdio_count = 1;
+
+  r = uv_spawn(uv_default_loop(), &process, &options);
+  ASSERT_OK(r);
+  close(high_fd);
+
+  r = uv_run(uv_default_loop(), UV_RUN_DEFAULT);
+  ASSERT_OK(r);
+  ASSERT_EQ(1, exit_cb_called);
+  ASSERT_EQ(1, close_cb_called);
+
+  MAKE_VALGRIND_HAPPY(uv_default_loop());
+  return 0;
+#else
+  RETURN_SKIP("Unix only test");
+#endif
+}
+
+
+#ifndef _WIN32
+TEST_IMPL(spawn_stdio_high_fd) {
+  uv_stdio_container_t* stdio;
+  uv_pipe_t pipe;
+  char fd_arg[32];
+  int sentinel;
+  int flags;
+  int fd;
+
+  init_process_options("spawn_helper5", exit_cb);
+  ASSERT_OK(uv_pipe_init(uv_default_loop(), &pipe, 0));
+
+  fd = open("/dev/null", O_RDONLY | O_NONBLOCK);
+  ASSERT_GE(fd, 0);
+  sentinel = fcntl(fd, F_DUPFD, 64);
+  ASSERT_GE(sentinel, 64);
+  ASSERT_OK(close(fd));
+  flags = fcntl(sentinel, F_GETFL);
+  ASSERT_GE(flags, 0);
+
+  stdio = calloc(sentinel, sizeof(*stdio));
+  ASSERT_NOT_NULL(stdio);
+  stdio[sentinel - 1].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+  stdio[sentinel - 1].data.stream = (uv_stream_t*) &pipe;
+  options.stdio = stdio;
+  options.stdio_count = sentinel;
+  snprintf(fd_arg, sizeof(fd_arg), "%d", sentinel - 1);
+  args[2] = fd_arg;
+  args[3] = "ignored";
+
+  /* The child must move the low pipe fd aside before mapping it to the high
+   * stdio slot. That temporary child fd must not affect the parent. */
+  ASSERT_OK(uv_spawn(uv_default_loop(), &process, &options));
+  ASSERT_EQ(flags, fcntl(sentinel, F_GETFL));
+  ASSERT_OK(close(sentinel));
+  free(stdio);
+
+  /* EOF also proves that the parent closed its copy of the child endpoint. */
+  ASSERT_OK(uv_read_start((uv_stream_t*) &pipe, on_alloc, on_read));
+  ASSERT_OK(uv_run(uv_default_loop(), UV_RUN_DEFAULT));
+  ASSERT_EQ(1, exit_cb_called);
+  ASSERT_EQ(2, close_cb_called);
+  ASSERT_OK(strcmp("fourth stdio!\n", output));
+
+  MAKE_VALGRIND_HAPPY(uv_default_loop());
+  return 0;
+}
+
+
+static void spawn_inherit_nonblock_alloc(uv_handle_t* handle,
+                                        size_t suggested_size,
+                                        uv_buf_t* buf) {
+  buf->base = output + output_used;
+  buf->len = 1;
+}
+
+
+static int spawn_inherit_nonblock(uv_stdio_flags flags, int missing) {
+  uv_stdio_container_t* stdio;
+  uv_pipe_t pipe;
+  int fds[2];
+  int child_fd;
+  int before;
+  int r;
+
+  init_process_options("spawn_helper1", exit_cb);
+  ASSERT_OK(uv_pipe(fds, UV_NONBLOCK_PIPE, 0));
+  ASSERT_OK(uv_pipe_init(uv_default_loop(), &pipe, 0));
+  ASSERT_OK(uv_pipe_open(&pipe, fds[0]));
+  before = fcntl(fds[0], F_GETFL);
+  ASSERT_GE(before, 0);
+  ASSERT_NE(0, before & O_NONBLOCK);
+
+  /* Exercise an upward remapping to a nonstandard child descriptor. */
+  child_fd = fds[0] + 1;
+  ASSERT_GT(child_fd, 2);
+  stdio = calloc(child_fd + 1, sizeof(*stdio));
+  ASSERT_NOT_NULL(stdio);
+  stdio[child_fd].flags = flags;
+  if (flags == UV_INHERIT_STREAM)
+    stdio[child_fd].data.stream = (uv_stream_t*) &pipe;
+  else
+    stdio[child_fd].data.file = fds[0];
+  options.stdio = stdio;
+  options.stdio_count = child_fd + 1;
+  if (missing)
+    options.file = "./test-file-does-not-exist";
+
+  r = uv_spawn(uv_default_loop(), &process, &options);
+  if (missing) {
+    ASSERT_EQ(UV_ENOENT, r);
+    uv_close((uv_handle_t*) &process, close_cb);
+  } else {
+    ASSERT_OK(r);
+  }
+  ASSERT_EQ(before, fcntl(fds[0], F_GETFL));
+  free(stdio);
+
+  /* Fill the one-byte buffer so the reader tries again while the writer is
+   * still open. A short read or EOF would hide a blocking descriptor. */
+  ASSERT_OK(uv_read_start((uv_stream_t*) &pipe,
+                          spawn_inherit_nonblock_alloc,
+                          on_read));
+  ASSERT_EQ(1, write(fds[1], "x", 1));
+  ASSERT_EQ(1, uv_run(uv_default_loop(), UV_RUN_NOWAIT));
+  ASSERT_EQ(1, output_used);
+  ASSERT_EQ('x', output[0]);
+
+  ASSERT_OK(close(fds[1]));
+  ASSERT_OK(uv_run(uv_default_loop(), UV_RUN_DEFAULT));
+  ASSERT_EQ(!missing, exit_cb_called);
+  ASSERT_EQ(2, close_cb_called);
+
+  MAKE_VALGRIND_HAPPY(uv_default_loop());
+  return 0;
+}
+
+
+TEST_IMPL(spawn_inherit_stream_nonblock) {
+  return spawn_inherit_nonblock(UV_INHERIT_STREAM, 0);
+}
+
+
+TEST_IMPL(spawn_inherit_stream_nonblock_fails) {
+  return spawn_inherit_nonblock(UV_INHERIT_STREAM, 1);
+}
+
+
+TEST_IMPL(spawn_inherit_fd_nonblock) {
+  return spawn_inherit_nonblock(UV_INHERIT_FD, 0);
+}
+
+
+TEST_IMPL(spawn_inherit_fd_nonblock_fails) {
+  return spawn_inherit_nonblock(UV_INHERIT_FD, 1);
+}
+
+#endif
 
 
 int spawn_tcp_server_helper(void) {
@@ -1259,6 +1667,37 @@ TEST_IMPL(spawn_detect_pipe_name_collisions_on_windows) {
     CloseHandle(pipe_handle);
   if (pipe_handle_local != INVALID_HANDLE_VALUE)
     CloseHandle(pipe_handle_local);
+
+  MAKE_VALGRIND_HAPPY(uv_default_loop());
+  return 0;
+}
+
+
+TEST_IMPL(spawn_job_on_windows) {
+  HANDLE child;
+  BOOL in_job;
+
+  init_process_options("spawn_helper4", fail_cb);
+  ASSERT_OK(uv_spawn(uv_default_loop(), &process, &options));
+
+  /* The child is in a job of its own; we aren't in it. */
+  ASSERT_NOT_NULL(process.job_handle);
+  ASSERT(IsProcessInJob(GetCurrentProcess(), process.job_handle, &in_job));
+  ASSERT(!in_job);
+
+  child = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, process.pid);
+  ASSERT_NOT_NULL(child);
+
+  uv_close((uv_handle_t*) &process, close_cb);
+  ASSERT_OK(uv_run(uv_default_loop(), UV_RUN_DEFAULT));
+  ASSERT_EQ(1, close_cb_called);
+
+  /* Closing the handle must not kill the child. */
+  ASSERT_EQ(WAIT_TIMEOUT, WaitForSingleObject(child, 100));
+
+  ASSERT(TerminateProcess(child, 1));
+  ASSERT_EQ(WAIT_OBJECT_0, WaitForSingleObject(child, INFINITE));
+  CloseHandle(child);
 
   MAKE_VALGRIND_HAPPY(uv_default_loop());
   return 0;
@@ -1994,10 +2433,45 @@ TEST_IMPL(spawn_auto_unref) {
 }
 
 
+#ifdef _WIN32
+/* Whether `child` holds, at handle value `value`, the same kernel object as
+ * our `handle`. Handle values index a per-process table, so merely testing
+ * `value` inside the child would also find whatever unrelated handle the
+ * child happens to have at that number.
+ */
+static int child_has_handle(HANDLE child, HANDLE value, HANDLE handle) {
+  union {
+    FARPROC proc;
+    sCompareObjectHandles pCompareObjectHandles;  /* Windows >= 10 */
+  } u;
+  HANDLE copy;
+  BOOL same;
+
+  u.proc = GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),
+                          "CompareObjectHandles");
+  ASSERT_NOT_NULL(u.proc);
+
+  /* Failure means nothing (or nothing duplicable, so not our file) is at
+   * that value in the child.
+   */
+  if (!DuplicateHandle(child, value, GetCurrentProcess(), &copy,
+                       0, FALSE, DUPLICATE_SAME_ACCESS))
+    return 0;
+
+  same = u.pCompareObjectHandles(copy, handle);
+  ASSERT_NE(0, CloseHandle(copy));
+  return same ? 1 : 0;
+}
+#endif
+
+
 TEST_IMPL(spawn_fs_open) {
   int r;
   uv_os_fd_t fd;
   uv_os_fd_t dup_fd;
+#ifdef _WIN32
+  HANDLE remote;
+#endif
   uv_fs_t fs_req;
   uv_pipe_t in;
   uv_write_t write_req;
@@ -2034,6 +2508,22 @@ TEST_IMPL(spawn_fs_open) {
 #endif
 
   ASSERT_OK(uv_spawn(uv_default_loop(), &process, &options));
+
+#ifdef _WIN32
+  /* The child blocks reading stdin until the writes below, so it is still
+   * alive to be inspected. Neither handle may have been inherited.
+   */
+  ASSERT_OK(child_has_handle(process.process_handle, fd, fd));
+  ASSERT_OK(child_has_handle(process.process_handle, dup_fd, fd));
+
+  /* And the check does find the file when the child does hold it. */
+  ASSERT_NE(0, DuplicateHandle(GetCurrentProcess(), fd,
+                               process.process_handle, &remote,
+                               0, FALSE, DUPLICATE_SAME_ACCESS));
+  ASSERT_EQ(1, child_has_handle(process.process_handle, remote, fd));
+  ASSERT_NE(0, DuplicateHandle(process.process_handle, remote,
+                               NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE));
+#endif
 
   buf = uv_buf_init((char*) &fd, sizeof(fd));
   ASSERT_OK(uv_write(&write_req,
@@ -2456,3 +2946,127 @@ TEST_IMPL(spawn_empty_command_line) {
   MAKE_VALGRIND_HAPPY(uv_default_loop());
   return 0;
 }
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+TEST_IMPL(spawn_exit_cb_closes_sibling) {
+  RETURN_SKIP("Test requires waitid(), not available on Windows or Cygwin.");
+}
+#else
+static uv_process_t sibling_processes[2];
+
+static void close_sibling_exit_cb(uv_process_t* process,
+                                  int64_t exit_status,
+                                  int term_signal) {
+  int i;
+
+  exit_cb_called++;
+  ASSERT_EQ(1, exit_cb_called);
+  ASSERT_EQ(1, exit_status);
+  ASSERT_OK(term_signal);
+
+  for (i = 0; i < 2; i++)
+    uv_close((uv_handle_t*) &sibling_processes[i], close_cb);
+}
+
+
+TEST_IMPL(spawn_exit_cb_closes_sibling) {
+  siginfo_t info;
+  int i;
+
+  init_process_options("spawn_helper1", close_sibling_exit_cb);
+
+  for (i = 0; i < 2; i++)
+    ASSERT_OK(uv_spawn(uv_default_loop(), &sibling_processes[i], &options));
+
+  /* Wait for both children to exit without reaping them, so that the loop
+   * reaps both of them in a single pass.
+   */
+  for (i = 0; i < 2; i++)
+    ASSERT_OK(waitid(P_PID,
+                     sibling_processes[i].pid,
+                     &info,
+                     WEXITED | WNOWAIT));
+
+  ASSERT_OK(uv_run(uv_default_loop(), UV_RUN_DEFAULT));
+
+  ASSERT_EQ(1, exit_cb_called);
+  ASSERT_EQ(2, close_cb_called);
+
+  MAKE_VALGRIND_HAPPY(uv_default_loop());
+  return 0;
+}
+#endif
+
+#ifndef _WIN32
+TEST_IMPL(spawn_posix_spawn_scratch_fd_collision) {
+  uv_stdio_container_t* stdio;
+  int in_pipe[2];
+  int out_pipe[2];
+  int base_fd;
+  char buf[32];
+  ssize_t n;
+  int i;
+
+  ASSERT_OK(pipe(in_pipe));
+  ASSERT_OK(pipe(out_pipe));
+
+  /* Find two consecutive unused fds after opening the pipes so dup2() cannot
+   * alias any pipe descriptor. */
+  base_fd = -1;
+  for (i = 10; i < 254; i++) {
+    if (fcntl(i, F_GETFD) == -1 && errno == EBADF &&
+        fcntl(i + 1, F_GETFD) == -1 && errno == EBADF) {
+      base_fd = i;
+      break;
+    }
+  }
+  ASSERT_NE(base_fd, -1);
+
+  ASSERT_EQ(dup2(out_pipe[1], base_fd), base_fd);
+  ASSERT_EQ(dup2(in_pipe[0], base_fd + 1), base_fd + 1);
+  ASSERT_OK(close(in_pipe[0]));
+  ASSERT_OK(close(out_pipe[1]));
+
+  ASSERT_EQ(6, write(in_pipe[1], "hello\n", 6));
+  ASSERT_OK(close(in_pipe[1]));
+
+  stdio = calloc(base_fd, sizeof(*stdio));
+  ASSERT_NOT_NULL(stdio);
+  for (i = 0; i < base_fd; i++)
+    stdio[i].flags = UV_IGNORE;
+
+  /* child_fds = { base_fd + 1, base_fd, 1, -1, ... } triggers the scratch-fd
+   * collision on fd 2: use_fd starts at base_fd, hits child_fds[1], increments
+   * to base_fd + 1, and must re-check child_fds[0]. */
+  stdio[0].flags = UV_INHERIT_FD;
+  stdio[0].data.file = base_fd + 1;
+  stdio[1].flags = UV_INHERIT_FD;
+  stdio[1].data.file = base_fd;
+  stdio[2].flags = UV_INHERIT_FD;
+  stdio[2].data.file = 1;
+
+  init_process_options("spawn_helper3", exit_cb);
+  options.stdio = stdio;
+  options.stdio_count = base_fd;
+
+  ASSERT_OK(uv_spawn(uv_default_loop(), &process, &options));
+  ASSERT_OK(close(base_fd));
+  ASSERT_OK(close(base_fd + 1));
+
+  ASSERT_OK(uv_run(uv_default_loop(), UV_RUN_DEFAULT));
+  ASSERT_EQ(1, exit_cb_called);
+  ASSERT_EQ(1, close_cb_called);
+  free(stdio);
+
+  memset(buf, 0, sizeof(buf));
+  do
+    n = read(out_pipe[0], buf, sizeof(buf) - 1);
+  while (n == -1 && errno == EINTR);
+  ASSERT_OK(close(out_pipe[0]));
+  ASSERT_EQ(n, 6);
+  ASSERT_OK(strcmp(buf, "hello\n"));
+
+  MAKE_VALGRIND_HAPPY(uv_default_loop());
+  return 0;
+}
+#endif

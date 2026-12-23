@@ -4664,6 +4664,40 @@ typedef NTSTATUS (NTAPI *sNtQueryInformationProcess)
                   ULONG Length,
                   PULONG ReturnLength);
 
+#if !defined(_OBJECT_ATTRIBUTES_DEFINED) && defined(__MINGW32__)
+# define _OBJECT_ATTRIBUTES_DEFINED
+#endif
+typedef struct _OBJECT_ATTRIBUTES {
+  ULONG Length;
+  HANDLE RootDirectory;
+  PUNICODE_STRING ObjectName;
+  ULONG Attributes;
+  PVOID SecurityDescriptor;
+  PVOID SecurityQualityOfService;
+} OBJECT_ATTRIBUTES, *POBJECT_ATTRIBUTES;
+
+#ifndef FILE_OPEN
+# define FILE_OPEN 0x00000001
+#endif
+
+/* NtCreateFile() is used to reopen an existing handle with a different
+ * access mask and sharing mode relative to itself (RootDirectory set to
+ * the handle, ObjectName empty), which works for directory handles where
+ * ReOpenFile() does not.
+ */
+typedef NTSTATUS (NTAPI *sNtCreateFile)
+                 (PHANDLE FileHandle,
+                  ACCESS_MASK DesiredAccess,
+                  POBJECT_ATTRIBUTES ObjectAttributes,
+                  PIO_STATUS_BLOCK IoStatusBlock,
+                  PLARGE_INTEGER AllocationSize,
+                  ULONG FileAttributes,
+                  ULONG ShareAccess,
+                  ULONG CreateDisposition,
+                  ULONG CreateOptions,
+                  PVOID EaBuffer,
+                  ULONG EaLength);
+
 /*
  * Kernel32 headers
  */
@@ -4758,6 +4792,9 @@ typedef DWORD (WINAPI *sPowerRegisterSuspendResumeNotification)
                HANDLE        Recipient,
                _PHPOWERNOTIFY RegistrationHandle);
 
+typedef DWORD (WINAPI *sPowerUnregisterSuspendResumeNotification)
+              (_HPOWERNOTIFY RegistrationHandle);
+
 typedef BOOL (WINAPI *sProcessPrng)(/*_Out_*/PBYTE pbData, SIZE_T cbData);
 
 /* from Winuser.h */
@@ -4778,6 +4815,8 @@ typedef HWINEVENTHOOK (WINAPI *sSetWinEventHook)
                        DWORD        idProcess,
                        DWORD        idThread,
                        UINT         dwflags);
+
+typedef BOOL (WINAPI *sUnhookWinEvent)(HWINEVENTHOOK hWinEventHook);
 
 /* From mstcpip.h */
 typedef struct _TCP_INITIAL_RTO_PARAMETERS {
@@ -4823,15 +4862,18 @@ extern sNtQueryVolumeInformationFile pNtQueryVolumeInformationFile;
 extern sNtQueryDirectoryFile pNtQueryDirectoryFile;
 extern sNtQuerySystemInformation pNtQuerySystemInformation;
 extern sNtQueryInformationProcess pNtQueryInformationProcess;
+extern sNtCreateFile pNtCreateFile;
 
 /* Powrprof.dll function pointer */
 extern sPowerRegisterSuspendResumeNotification pPowerRegisterSuspendResumeNotification;
+extern sPowerUnregisterSuspendResumeNotification pPowerUnregisterSuspendResumeNotification;
 
 /* bcryptprimitives.dll function pointer */
 extern sProcessPrng pProcessPrng;
 
 /* User32.dll function pointer */
 extern sSetWinEventHook pSetWinEventHook;
+extern sUnhookWinEvent pUnhookWinEvent;
 
 /* api-ms-win-core-file-l2-1-4.dll function pointers */
 extern sGetFileInformationByName pGetFileInformationByName;

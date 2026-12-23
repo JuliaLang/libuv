@@ -3,10 +3,9 @@
 Upgrading
 =========
 
-Migration guides for different libuv versions, starting with 1.0.
+Migration guides for different libuv versions, starting with 2.0.
 
 .. toctree::
    :maxdepth: 1
 
-   migration_010_100
    migration_100_200

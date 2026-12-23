@@ -139,6 +139,8 @@ void uv__pipe_endgame(uv_loop_t* loop, uv_pipe_t* handle);
  * TTY
  */
 void uv__console_init(void);
+void uv__console_cleanup(void);
+void uv__thread_cleanup(void);
 
 int uv__tty_read_start(uv_tty_t* handle, uv_alloc_cb alloc_cb,
     uv_read_cb read_cb);
@@ -215,6 +217,7 @@ void uv__process_endgame(uv_loop_t* loop, uv_process_t* handle);
  * FS
  */
 void uv__fs_init(void);
+void uv__fs_cleanup(void);
 
 
 /*
@@ -230,6 +233,7 @@ void uv__fs_event_endgame(uv_loop_t* loop, uv_fs_event_t* handle);
  * Utilities.
  */
 void uv__util_init(void);
+void uv__util_cleanup(void);
 
 uint64_t uv__hrtime(unsigned int scale);
 __declspec(noreturn) void uv_fatal_error(const int errorno, const char* syscall);
@@ -271,6 +275,7 @@ void uv__winapi_init(void);
  * Winsock utility functions
  */
 void uv__winsock_init(void);
+void uv__winsock_cleanup(void);
 
 int uv__ntstatus_to_winsock_error(NTSTATUS status);
 
@@ -305,7 +310,25 @@ void uv__wake_all_loops(void);
  * Init system wake-up detection
  */
 void uv__init_detect_system_wakeup(void);
+void uv__detect_system_wakeup_cleanup(void);
 
 int uv_translate_write_sys_error(int sys_errno);
+
+/* A FILETIME holds 100 ns ticks. */
+#define NSEC_PER_TICK 100
+#define TICKS_PER_SEC ((int64_t) 1e9 / NSEC_PER_TICK)
+
+/* Converts a CPU time from GetProcessTimes() or GetThreadTimes() to seconds
+ * and microseconds. Don't use FileTimeToSystemTime() for this: it treats the
+ * value as a calendar date, so anything over 24 hours moves into wDay.
+ */
+INLINE static void uv__filetime_to_timeval(const FILETIME* ft,
+                                           uv_timeval_t* tv) {
+  uint64_t ticks;
+
+  ticks = (uint64_t) ft->dwHighDateTime << 32 | ft->dwLowDateTime;
+  tv->tv_sec = (int64_t) (ticks / TICKS_PER_SEC);
+  tv->tv_usec = (int32_t) (ticks % TICKS_PER_SEC / 10);
+}
 
 #endif /* UV_WIN_INTERNAL_H_ */

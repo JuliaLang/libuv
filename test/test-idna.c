@@ -33,8 +33,26 @@
 #include <string.h>
 
 TEST_IMPL(utf8_decode1) {
+  static const char invalid[][5] = {
+    "\xE2\x41\x42",
+    "\xE2\xC1\xC2",
+    "\xF1\x41\x42\x80",
+    "\xF1\x41\x80\x42",
+    "\xF1\x80\x41\x42",
+    "\xF1\xC1\xC2\x80",
+    "\xF1\xC1\x80\xC2",
+    "\xF1\x80\xC1\xC2",
+    "\xF1\x01\x41\xC1"
+  };
+  static const char truncated[][4] = {
+    "\xC3",
+    "\xE2\x80",
+    "\xF0\x90",
+    "\xF4\x8F\xBF"
+  };
   const char* p;
   char b[32];
+  size_t j;
   int i;
 
   /* ASCII. */
@@ -102,6 +120,22 @@ TEST_IMPL(utf8_decode1) {
     ASSERT_PTR_EQ(p, b + i);
   }
 
+  /* Invalid continuation bytes must not cancel each other out. */
+  for (j = 0; j < ARRAY_SIZE(invalid); j++) {
+    p = invalid[j];
+    ASSERT_EQ((unsigned) -1,
+              uv__utf8_decode1(&p, invalid[j] + strlen(invalid[j])));
+    ASSERT_PTR_EQ(p, invalid[j] + strlen(invalid[j]));
+  }
+
+  /* A sequence cut short by the end of the input is not a shorter one. */
+  for (j = 0; j < ARRAY_SIZE(truncated); j++) {
+    p = truncated[j];
+    ASSERT_EQ((unsigned) -1,
+              uv__utf8_decode1(&p, truncated[j] + strlen(truncated[j])));
+    ASSERT_PTR_EQ(p, truncated[j] + 1);
+  }
+
   return 0;
 }
 
@@ -160,6 +194,15 @@ TEST_IMPL(idna_toascii) {
   F("\xC0\x80\xC1\x80", UV_EINVAL);  /* Overlong UTF-8 sequence. */
   F("\xC0\x80\xC1\x80.com", UV_EINVAL);  /* Overlong UTF-8 sequence. */
   F("", UV_EINVAL);
+  F("\xE2\x41\x42", UV_EINVAL);
+  F("\xE2\xC1\xC2.com", UV_EINVAL);
+  F("\xF1\x41\x42\x80", UV_EINVAL);
+  F("\xF1\x41\x80\x42.com", UV_EINVAL);
+  F("\xF1\x80\x41\x42", UV_EINVAL);
+  F("\xF1\x01\x41\xC1.com", UV_EINVAL);
+  F("\xE2\x80", UV_EINVAL);  /* Truncated UTF-8 sequence. */
+  F("example.\xF0\x90", UV_EINVAL);  /* Truncated UTF-8 sequence. */
+  F("\xF4\x8F\xBF", UV_EINVAL);  /* Truncated UTF-8 sequence. */
   /* No conversion. */
   T(".", ".");
   T(".com", ".com");
@@ -247,6 +290,15 @@ TEST_IMPL(wtf8) {
 
   /* Invalid start byte for UTF-8/WTF-8 sequence */
   ASSERT_EQ(UV_EINVAL, uv_wtf8_length_as_utf16("\xFF"));
+
+  /* Overlong 3- and 4-byte encodings of '/' must be rejected. */
+  ASSERT_EQ(UV_EINVAL, uv_wtf8_length_as_utf16("\xE0\x80\xAF"));
+  ASSERT_EQ(UV_EINVAL, uv_wtf8_length_as_utf16("\xF0\x80\x80\xAF"));
+
+  /* The shortest 3- and 4-byte encodings, and a lone surrogate, are valid. */
+  ASSERT_EQ(2, uv_wtf8_length_as_utf16("\xE0\xA0\x80"));
+  ASSERT_EQ(3, uv_wtf8_length_as_utf16("\xF0\x90\x80\x80"));
+  ASSERT_EQ(2, uv_wtf8_length_as_utf16("\xED\xA0\x80"));
   return 0;
 }
 
@@ -290,6 +342,76 @@ TEST_IMPL(utf16_to_wtf8_exact_fill) {
     /* NUL must land inside the buffer; canary byte must be untouched. */
     ASSERT_EQ((unsigned char) mem[buf_size], 0xAA);
   }
+
+  return 0;
+}
+
+
+TEST_IMPL(utf16_to_wtf8_enobufs_len) {
+  static const uint16_t u2[] = { 0x00E9, 0 };          /* 2-byte UTF-8 */
+  static const uint16_t u3[] = { 0x4E2D, 0 };          /* 3-byte UTF-8 */
+  static const uint16_t u4[] = { 0xD83D, 0xDE00, 0 };  /* 4-byte UTF-8 */
+  static const uint16_t multi[] = { 0x0041, 0x4E2D, 0 }; /* 1 + 3 = 4 bytes */
+  char buf[16];
+  char* target;
+  size_t len;
+  size_t cap;
+
+  /* 2-byte char into 1-byte capacity */
+  target = buf;
+  len = 1;
+  ASSERT_EQ(UV_ENOBUFS, uv_utf16_to_wtf8(u2, 1, &target, &len));
+  ASSERT_EQ(2, len);
+
+  /* 3-byte char into 0, 1, 2-byte capacity (both explicit and NUL-terminated) */
+  for (cap = 0; cap < 3; cap++) {
+    target = buf;
+    len = cap;
+    ASSERT_EQ(UV_ENOBUFS, uv_utf16_to_wtf8(u3, 1, &target, &len));
+    ASSERT_EQ(3, len);
+
+    target = buf;
+    len = cap;
+    ASSERT_EQ(UV_ENOBUFS, uv_utf16_to_wtf8(u3, -1, &target, &len));
+    ASSERT_EQ(3, len);
+  }
+
+  /* 4-byte surrogate pair into 0, 1, 2, 3-byte capacity */
+  for (cap = 0; cap < 4; cap++) {
+    target = buf;
+    len = cap;
+    ASSERT_EQ(UV_ENOBUFS, uv_utf16_to_wtf8(u4, 2, &target, &len));
+    ASSERT_EQ(4, len);
+
+    target = buf;
+    len = cap;
+    ASSERT_EQ(UV_ENOBUFS, uv_utf16_to_wtf8(u4, -1, &target, &len));
+    ASSERT_EQ(4, len);
+  }
+
+  /* ASCII followed by 4-byte surrogate pair overflowing mid-pair */
+  {
+    static const uint16_t ascii_u4[] = { 0x0041, 0xD83D, 0xDE00, 0 };
+    target = buf;
+    len = 2;
+    ASSERT_EQ(UV_ENOBUFS, uv_utf16_to_wtf8(ascii_u4, 3, &target, &len));
+    ASSERT_EQ(5, len);
+  }
+
+  /* Retry using the reported length must succeed with exact output */
+  target = buf;
+  len = 2;
+  ASSERT_EQ(UV_ENOBUFS, uv_utf16_to_wtf8(u3, 1, &target, &len));
+  ASSERT_EQ(3, len);
+  ASSERT_OK(uv_utf16_to_wtf8(u3, 1, &target, &len));
+  ASSERT_EQ(3, len);
+  ASSERT_MEM_EQ(buf, "\xE4\xB8\xAD\0", 4);
+
+  /* Multi-char input where 2nd char overflows still reports exact length */
+  target = buf;
+  len = 2;
+  ASSERT_EQ(UV_ENOBUFS, uv_utf16_to_wtf8(multi, 2, &target, &len));
+  ASSERT_EQ(4, len);
 
   return 0;
 }

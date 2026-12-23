@@ -152,12 +152,16 @@ union uv__sockaddr {
 # define UV__POLLPRI 0
 #endif
 
-#if !defined(O_CLOEXEC) && defined(__FreeBSD__)
 /*
  * It may be that we are just missing `__POSIX_VISIBLE >= 200809`.
  * Try using fixed value const and give up, if it doesn't work
  */
-# define O_CLOEXEC 0x00100000
+#if !defined(O_CLOEXEC)
+# if defined(__FreeBSD__)
+#  define O_CLOEXEC 0x100000
+# elif defined(__MVS__)
+#  define O_CLOEXEC 0x080000
+# endif
 #endif
 
 typedef struct uv__stream_queued_fds_s uv__stream_queued_fds_t;
@@ -447,10 +451,27 @@ int uv___stream_fd(const uv_stream_t* handle);
 #define uv__stream_fd(handle) ((handle)->io_watcher.fd)
 #endif /* defined(__APPLE__) */
 
+/* kqueue platforms: use kevent64() on 64-bit Apple, which accepts
+ * KEVENT_FLAG_IMMEDIATE so that a zero-timeout poll returns without
+ * blocking. Elsewhere fall back to kevent(), where the flags argument
+ * is dropped. */
+#if defined(__APPLE__) && defined(__LP64__)
+#define UV__SET_EVENT(a, b, c, d, e) EV_SET64(a, b, c, d, e, 0, 0, 0, 0)
+#define UV__KEVENT(a, b, c, d, e, f, g) kevent64(a, b, c, d, e, f, g)
+#define UV__KEVENT_S struct kevent64_s
+#define UV__KEVENT_FLAG_IMMEDIATE KEVENT_FLAG_IMMEDIATE
+#else
+#define UV__SET_EVENT(a, b, c, d, e) EV_SET(a, b, c, d, e, 0, 0)
+#define UV__KEVENT(a, b, c, d, e, f, g) kevent(a, b, c, d, e, g)
+#define UV__KEVENT_S struct kevent
+#define UV__KEVENT_FLAG_IMMEDIATE 0
+#endif
+
 int uv__make_pipe(int fds[2], int flags);
 
 #if defined(__APPLE__)
 
+void uv__process_title_init(void);
 int uv__fsevents_init(uv_fs_event_t* handle);
 int uv__fsevents_close(uv_fs_event_t* handle);
 void uv__fsevents_loop_delete(uv_loop_t* loop);

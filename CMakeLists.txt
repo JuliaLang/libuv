@@ -25,7 +25,23 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 
-option(LIBUV_BUILD_SHARED "Build shared lib" ON)
+get_property(uv__shared_default GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS)
+
+option(LIBUV_BUILD_SHARED "Build shared lib" ${uv__shared_default})
+
+# Only works if the downstream project's CMakeLists.txt includes the kernel
+# before libuv. Seems like a safe assumption and worth a shot.
+if(TARGET freertos_kernel)
+  set(uv__freertos_default ON)
+else()
+  set(uv__freertos_default OFF)
+endif()
+
+option(LIBUV_BUILD_FOR_FREERTOS "Build for FreeRTOS" ${uv__freertos_default})
+if(LIBUV_BUILD_FOR_FREERTOS)
+  # Normal variable, shadows the cache entry. Also turns off LIBUV_BUILD_TESTS.
+  set(LIBUV_BUILD_SHARED OFF)
+endif()
 
 cmake_dependent_option(LIBUV_BUILD_TESTS
   "Build the unit tests when BUILD_TESTING is enabled and we are the root project" ON
@@ -172,9 +188,12 @@ if (MSVC)
 endif()
 
 set(uv_sources
+    src/alloc.c
+    src/fs-common.c
     src/idna.c
     src/inet.c
     src/loop-watcher.c
+    src/net-common.c
     src/random.c
     src/strscpy.c
     src/strtok.c
@@ -261,6 +280,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "AIX")
        _THREAD_SAFE
        _XOPEN_SOURCE=500
        HAVE_SYS_AHAFS_EVPRODS_H)
+  list(APPEND uv_ldflags "-Wl,-bbigtoc")
   list(APPEND uv_libraries perfstat)
   list(APPEND uv_sources
        src/unix/aix.c
@@ -282,19 +302,19 @@ if(APPLE OR CMAKE_SYSTEM_NAME MATCHES "Android|Linux")
   list(APPEND uv_sources src/unix/proctitle.c)
 endif()
 
-if(CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD")
+if(CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|MidnightBSD")
   list(APPEND uv_sources src/unix/freebsd.c)
 endif()
 
-if(CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|NetBSD|OpenBSD")
+if(CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|MidnightBSD|NetBSD|OpenBSD")
   list(APPEND uv_sources src/unix/posix-hrtime.c src/unix/bsd-proctitle.c)
 endif()
 
-if(APPLE OR CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|NetBSD|OpenBSD")
+if(APPLE OR CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|MidnightBSD|NetBSD|OpenBSD")
   list(APPEND uv_sources src/unix/bsd-ifaddrs.c src/unix/kqueue.c)
 endif()
 
-if(CMAKE_SYSTEM_NAME MATCHES "FreeBSD")
+if(CMAKE_SYSTEM_NAME MATCHES "FreeBSD|MidnightBSD")
   list(APPEND uv_sources src/unix/random-getrandom.c)
 endif()
 
@@ -389,6 +409,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "OS400")
        _LINUX_SOURCE_COMPAT
        _THREAD_SAFE
        _XOPEN_SOURCE=500)
+  list(APPEND uv_ldflags "-Wl,-bbigtoc")
   list(APPEND uv_sources
     src/unix/aix-common.c
     src/unix/ibmi.c
@@ -433,9 +454,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "QNX")
   list(APPEND uv_libraries socket)
 endif()
 
-if(APPLE OR CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|Linux|NetBSD|OpenBSD")
-  list(APPEND uv_test_libraries util)
-  list(APPEND uv_libraries m)
+if(APPLE OR CMAKE_SYSTEM_NAME MATCHES "DragonFly|FreeBSD|Linux|MidnightBSD|NetBSD|OpenBSD")
+  list(APPEND uv_test_libraries m util)
 endif()
 
 if(CYGWIN OR MSYS)
@@ -452,6 +472,29 @@ if(CYGWIN OR MSYS)
        src/unix/sysinfo-memory.c)
 endif()
 
+if(LIBUV_BUILD_FOR_FREERTOS)
+  set(uv_sources
+      src/alloc.c
+      src/idna.c
+      src/inet.c
+      src/rtos/freertos.c
+      src/rtos/freertos-stubs.c
+      src/strscpy.c
+      src/timer.c
+      src/uv-common.c
+      src/uv-data-getter-setters.c
+      src/version.c)
+  set(uv_defines)  # drop _GNU_SOURCE, _FILE_OFFSET_BITS etc.
+  set(uv_libraries freertos_kernel)
+  # Same caveat as freertos_kernel: the downstream project has to include
+  # FreeRTOS-Plus-TCP before libuv.
+  if(TARGET freertos_plus_tcp)
+    list(APPEND uv_sources src/rtos/freertos-udp.c)
+    list(APPEND uv_defines UV__FREERTOS_PLUS_TCP=1)
+    list(APPEND uv_libraries freertos_plus_tcp)
+  endif()
+endif()
+
 if(LIBUV_BUILD_SHARED)
   add_library(uv SHARED ${uv_sources})
   target_compile_definitions(uv
@@ -461,6 +504,7 @@ if(LIBUV_BUILD_SHARED)
       BUILDING_UV_SHARED=1
       ${uv_defines})
   target_compile_options(uv PRIVATE ${uv_cflags})
+  target_link_options(uv PRIVATE ${uv_ldflags})
   target_include_directories(uv
     PUBLIC
       $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
@@ -478,6 +522,7 @@ endif()
 add_library(uv_a STATIC ${uv_sources})
 target_compile_definitions(uv_a PRIVATE ${uv_defines})
 target_compile_options(uv_a PRIVATE ${uv_cflags})
+target_link_options(uv_a PRIVATE ${uv_ldflags})
 target_include_directories(uv_a
   PUBLIC
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
@@ -492,6 +537,9 @@ target_link_libraries(uv_a ${uv_libraries})
 set_target_properties(uv_a PROPERTIES OUTPUT_NAME "uv")
 if(WIN32)
   set_target_properties(uv_a PROPERTIES PREFIX "lib")
+endif()
+if(LIBUV_BUILD_FOR_FREERTOS)
+  target_compile_definitions(uv_a PUBLIC UV_FREERTOS)
 endif()
 
 if(LIBUV_BUILD_TESTS)
@@ -524,6 +572,7 @@ if(LIBUV_BUILD_TESTS)
     test/runner.c)
   target_compile_definitions(uv_run_benchmarks_a PRIVATE ${uv_defines})
   target_compile_options(uv_run_benchmarks_a PRIVATE ${uv_cflags})
+  target_link_options(uv_run_benchmarks_a PRIVATE ${uv_ldflags})
   target_link_libraries(uv_run_benchmarks_a uv_a ${uv_test_libraries})
 
   list(APPEND uv_test_sources
@@ -567,6 +616,7 @@ if(LIBUV_BUILD_TESTS)
        test/test-getaddrinfo.c
        test/test-gethostname.c
        test/test-getnameinfo.c
+       test/test-getrusage.c
        test/test-getsockname.c
        test/test-getters-setters.c
        test/test-gettimeofday.c
@@ -722,6 +772,8 @@ if(LIBUV_BUILD_TESTS)
   target_compile_definitions(uv_run_tests
                              PRIVATE ${uv_defines} USING_UV_SHARED=1)
   target_compile_options(uv_run_tests PRIVATE ${uv_cflags})
+  target_link_options(uv_run_tests PRIVATE ${uv_ldflags})
+  target_include_directories(uv_run_tests PRIVATE src)
   target_link_libraries(uv_run_tests uv ${uv_test_libraries})
   add_test(NAME uv_test
            COMMAND uv_run_tests
@@ -739,6 +791,8 @@ if(LIBUV_BUILD_TESTS)
   add_executable(uv_run_tests_a ${uv_test_sources} uv_win_longpath.manifest)
   target_compile_definitions(uv_run_tests_a PRIVATE ${uv_defines})
   target_compile_options(uv_run_tests_a PRIVATE ${uv_cflags})
+  target_link_options(uv_run_tests_a PRIVATE ${uv_ldflags})
+  target_include_directories(uv_run_tests_a PRIVATE src)
   if(QEMU)
     target_link_libraries(uv_run_tests_a uv_a ${uv_test_libraries} -static)
   else()
@@ -788,18 +842,24 @@ configure_file(libuv-static.pc.in libuv-static.pc @ONLY)
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES LICENSE-extra DESTINATION ${CMAKE_INSTALL_DOCDIR})
-install(FILES ${PROJECT_BINARY_DIR}/libuv-static.pc
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
-install(TARGETS uv_a EXPORT libuvConfig
-        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(EXPORT libuvConfig
-	DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/libuv
-	NAMESPACE libuv::)
-write_basic_package_version_file(libuvConfigVersion.cmake
-                                 VERSION ${PACKAGE_VERSION}
-                                 COMPATIBILITY SameMajorVersion)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/libuvConfigVersion.cmake
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/libuv)
+if(LIBUV_BUILD_FOR_FREERTOS)
+  # freertos_kernel is not ours to export, and -lfreertos_kernel in a .pc
+  # file is meaningless. Install only the headers and the static library.
+  install(TARGETS uv_a ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+else()
+  install(FILES ${PROJECT_BINARY_DIR}/libuv-static.pc
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+  install(TARGETS uv_a EXPORT libuvConfig
+          ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  install(EXPORT libuvConfig
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/libuv
+          NAMESPACE libuv::)
+  write_basic_package_version_file(libuvConfigVersion.cmake
+                                   VERSION ${PACKAGE_VERSION}
+                                   COMPATIBILITY SameMajorVersion)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/libuvConfigVersion.cmake
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/libuv)
+endif()
 
 if(LIBUV_BUILD_SHARED)
   # The version in the filename is mirroring the behaviour of autotools.
@@ -832,6 +892,12 @@ else()
 endif()
 
 add_library(libuv::libuv ALIAS ${LIB_SELECTED})
+
+# Lets downstream projects link against `uv` regardless of whether the shared
+# library is built.
+if(NOT LIBUV_BUILD_SHARED)
+  add_library(uv ALIAS uv_a)
+endif()
 
 message(STATUS "summary of build options:
     Install prefix:  ${CMAKE_INSTALL_PREFIX}

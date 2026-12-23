@@ -47,6 +47,7 @@ Documentation
    api
    guide
    upgrading
+   freertos
 
 
 Downloads

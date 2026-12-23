@@ -38,6 +38,10 @@
 #include <paths.h>
 #include <dlfcn.h>
 
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
+#include <gnu/libc-version.h>  /* gnu_get_libc_version() */
+#endif
+
 #if defined(__PASE__)
 #define _PATH_DEFPATH "/QOpenSys/pkgs/bin:/QOpenSys/usr/bin:/usr/bin"
 #elif defined(_AIX)
@@ -73,6 +77,14 @@ extern char **environ;
 #if defined(__linux__) || \
     defined(__GNU__)
 # include <grp.h>
+#endif
+
+#if defined(__NetBSD__)
+# include <sys/sysctl.h>
+#endif
+
+#if defined(__linux__) && !defined(__ANDROID__)
+# include <sched.h>
 #endif
 
 #if defined(__MVS__)
@@ -184,14 +196,10 @@ void uv__wait_children(uv_loop_t* loop) {
     uv__queue_insert_tail(&pending, &process->queue);
   }
 
-  h = &pending;
-  q = uv__queue_head(h);
-  while (q != h) {
+  while (!uv__queue_empty(&pending)) {
+    q = uv__queue_head(&pending);
+    uv__queue_remove(q);
     process = uv__queue_data(q, uv_process_t, queue);
-    q = uv__queue_next(q);
-
-    uv__queue_remove(&process->queue);
-    uv__queue_init(&process->queue);
     uv__handle_stop(process);
 
     if (process->exit_cb == NULL)
@@ -307,7 +315,13 @@ static int uv__process_open_stream(uv_stdio_container_t* container,
   if (container->flags & UV_READABLE_PIPE)
     flags |= UV_HANDLE_WRITABLE;
 
-  return uv__stream_open(container->data.stream, pipefds[0], flags);
+  err = uv__stream_open(container->data.stream, pipefds[0], flags);
+  /* Ownership of pipefds[0] transferred to the stream, except stdio fds
+   * which uv__stream_close() does not close on rollback. */
+  if (err == 0 && pipefds[0] > STDERR_FILENO)
+    pipefds[0] = -1;
+
+  return err;
 }
 
 
@@ -496,6 +510,10 @@ static void uv__process_child_init(const uv_process_options_t* options,
   if (sigprocmask(SIG_SETMASK, &signewset, NULL) != 0)
     abort();
 
+  /* glibc's execvp() can return -1 without setting errno when every PATH
+   * entry is >= PATH_MAX; seed errno so uv__write_errno() reports UV_ENOENT
+   * instead of 0 or a stale error. */
+  errno = ENOENT;
 #ifdef __MVS__
   execvpe(options->file, options->args, environ);
 #else
@@ -528,32 +546,155 @@ static void uv__spawn_init_can_use_setsid(void) {
 #endif
 
 
+#if defined(__NetBSD__)
+/* Until PR kern/60653 was fixed, posix_spawn() left the stack base of the
+ * new image in the calling process: getcontext() in the parent and
+ * AT_STACKBASE in the child then point outside the actual stack, which
+ * breaks garbage collectors that scan the stack. The fix is in 11.99.8,
+ * 11.1 and 10.3. Check the running kernel, not the headers.
+ */
+static int uv__spawn_netbsd_stackbase_fixed(void) {
+  int which[] = {CTL_KERN, KERN_OSREV};
+  int rev;
+  size_t len;
+
+  len = sizeof(rev);
+  if (sysctl(which, ARRAY_SIZE(which), &rev, &len, NULL, 0))
+    return 0;
+
+  if (rev >= 1199000800)  /* 11.99.8 */
+    return 1;
+  if (rev >= 1199000000)
+    return 0;
+  if (rev >= 1101000000)  /* 11.1 */
+    return 1;
+  if (rev >= 1100000000)
+    return 0;
+  return rev >= 1003000000;  /* 10.3 */
+}
+#endif
+
+
+#if defined(__DragonFly__)
+static int uv__spawn_set_posix_spawn_attrs(posix_spawnattr_t* attrs,
+                                           const uv_process_options_t* options);
+
+/* DragonFly's posix_spawn() resets signals 1 to _SIG_MAXSIG inclusive when
+ * POSIX_SPAWN_SETSIGDEF is set, but sigaction() rejects _SIG_MAXSIG itself,
+ * so the full set that libuv passes makes every spawn fail with EINVAL. The
+ * libc fix did not change __DragonFly_version, so try it: spawn an empty
+ * path with the attributes libuv uses. A fixed libc gets as far as exec and
+ * fails with ENOENT, a broken one fails before that with EINVAL.
+ */
+static int uv__spawn_dragonfly_sigdefault_works(void) {
+  uv_process_options_t options;
+  posix_spawnattr_t attrs;
+  char* args[] = { "", NULL };
+  pid_t pid;
+  int status;
+  int err;
+
+  memset(&options, 0, sizeof(options));
+  if (uv__spawn_set_posix_spawn_attrs(&attrs, &options))
+    return 0;
+
+  /* The child is created before the error is known, so reap it either way. */
+  pid = -1;
+  err = posix_spawn(&pid, "", NULL, &attrs, args, environ);
+  (void) posix_spawnattr_destroy(&attrs);
+
+  if (pid > 0)
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR);
+
+  return err == ENOENT;
+}
+#endif
+
+
+#if defined(__linux__) && !defined(__ANDROID__)
+static int uv__spawn_probe_clone_vm(void* arg) {
+  (void) arg;
+  posix_spawn_works = 1;
+  return 0;
+}
+#endif
+
 static void uv__spawn_init_posix_spawn(void) {
 #if defined(__OpenBSD__)
   /* Always use fork(). Its posix_spawn() works different from other
    * Unices in that it returns 0 instead of EACCES or ENOENT for paths
    * that don't exist. See https://github.com/libuv/libuv/issues/5240.
    */
+#elif defined(__sun) && !defined(__illumos__)
+  /* Solaris posix_spawn() may return ENOENT when an already started
+   * shell cannot find its command. Use fork() to preserve the shell
+   * exit status.
+   */
 #else
-#if !defined(__linux__) && !defined(_AIX) && !defined(__PASE__)
+#if defined(__DragonFly__)
+  posix_spawn_works = uv__spawn_dragonfly_sigdefault_works();
+#elif defined(__NetBSD__)
+  posix_spawn_works = uv__spawn_netbsd_stackbase_fixed();
+#elif !defined(__linux__) && !defined(_AIX) && !defined(__PASE__)
   posix_spawn_works = 1;
 #elif !defined(__ANDROID__)
+#if defined(__linux__)
+  /* Only used once (guarded by uv_once), while the parent is suspended. */
+  static long stack[2048];
+#endif
+  sigset_t signewset;
+  sigset_t sigoldset;
   pid_t pid;
+  pid_t r;
+  int options;
   int status;
+#if defined(__GLIBC__) && !defined(__UCLIBC__)
+  const char* version;
+
+  /* Before glibc 2.24, posix_spawn() does not report exec() failures (it
+   * returns 0 and the child exits with status 127), and it also exits the
+   * child with status 127 if any signal in the sigdefault set can't be reset,
+   * such as SIGKILL. Use fork() there instead. */
+  version = gnu_get_libc_version();
+  if (version[0] == '2' && version[1] == '.' && atoi(version + 2) < 24)
+    return;
+#endif
 
   /* Probe whether vfork()/clone(CLONE_VM) correctly shares the address space,
-   * i.e. a write by the child before _exit() is visible to the parent once it
-   * resumes.  On Linux vfork() is equivalent to
-   * clone(CLONE_VM|CLONE_VFORK|SIGCHLD). On QEMU and WSL1, CLONE_VM is broken,
-   * resulting in glibc errors if we try to use posix_spawn(). */
+   * i.e. a write by the child before it exits is visible to the parent once
+   * it resumes. On QEMU and WSL1, CLONE_VM is broken, resulting in glibc
+   * errors if we try to use posix_spawn().
+   *
+   * On Linux, use clone() with a termination signal of 0 rather than vfork(),
+   * so the probe does not raise a SIGCHLD that user code could observe, and
+   * reap it with __WCLONE.
+   *
+   * Block all signals in the child: it shares our memory and TLS, so a signal
+   * handler running there could corrupt our state or overflow its stack. */
   posix_spawn_works = 0;
+  sigfillset(&signewset);
+  if (pthread_sigmask(SIG_BLOCK, &signewset, &sigoldset) != 0)
+    abort();
+#if defined(__linux__)
+  pid = clone(uv__spawn_probe_clone_vm,
+              stack + ARRAY_SIZE(stack),
+              CLONE_VM | CLONE_VFORK,
+              NULL);
+  options = __WCLONE;
+#else
   pid = vfork();
   if (pid == 0) {
     posix_spawn_works = 1;
     _exit(0);
   }
+  options = 0;
+#endif
+  if (pthread_sigmask(SIG_SETMASK, &sigoldset, NULL) != 0)
+    abort();
   if (pid > 0)
-    waitpid(pid, &status, 0);
+    do
+      r = waitpid(pid, &status, options);
+    while (r == -1 && errno == EINTR);
 #endif
 
   /* Try to locate all new functions at runtime.
@@ -659,11 +800,14 @@ static int uv__spawn_set_posix_spawn_file_actions(
     const uv_process_options_t* options,
     int stdio_count,
     int (*pipes)[2]) {
+  int child_fds_storage[8];
+  int* child_fds;
   int fd;
   int fd2;
   int use_fd;
   int err;
 
+  child_fds = child_fds_storage;
   err = posix_spawn_file_actions_init(actions);
   if (err != 0) {
     /* If initialization fails, no need to de-init, just return */
@@ -682,14 +826,25 @@ static int uv__spawn_set_posix_spawn_file_actions(
       goto error;
   }
 
-  /* Do not return ENOSYS after this point, as we may mutate pipes. */
+  if (stdio_count > (int) ARRAY_SIZE(child_fds_storage)) {
+    child_fds = uv__malloc(stdio_count * sizeof(*child_fds));
+    if (child_fds == NULL) {
+      err = ENOMEM;
+      goto error;
+    }
+  }
+
+  /* File actions only remap descriptors in the child. Keep the parent's
+   * descriptors intact for stream setup and cleanup. */
+  for (fd = 0; fd < stdio_count; fd++)
+    child_fds[fd] = pipes[fd][1];
 
   /* First duplicate low numbered fds, since it's not safe to duplicate them,
    * they could get replaced. Example: swapping stdout and stderr; without
    * this fd 2 (stderr) would be duplicated into fd 1, thus making both
    * stdout and stderr go to the same fd, which was not the intention. */
   for (fd = 0; fd < stdio_count; fd++) {
-    use_fd = pipes[fd][1];
+    use_fd = child_fds[fd];
 #if defined(__APPLE__) || defined(__linux__)
     if (use_fd < 0 || use_fd >= fd)
       continue;
@@ -705,24 +860,24 @@ static int uv__spawn_set_posix_spawn_file_actions(
       /* If we were not setting POSIX_SPAWN_CLOEXEC_DEFAULT, we would need to
        * also consider whether fcntl(fd, F_GETFD) returned without the
        * FD_CLOEXEC flag set. */
-      if (pipes[fd2][1] == use_fd) {
+      if (child_fds[fd2] == use_fd) {
         use_fd++;
-        fd2 = 0;
+        fd2 = -1;
       }
     }
     err = posix_spawn_file_actions_adddup2(
       actions,
-      pipes[fd][1],
+      child_fds[fd],
       use_fd);
     assert(err != ENOSYS);
     if (err != 0)
       goto error;
-    pipes[fd][1] = use_fd;
+    child_fds[fd] = use_fd;
   }
 
   /* Second, move the descriptors into their respective places */
   for (fd = 0; fd < stdio_count; fd++) {
-    use_fd = pipes[fd][1];
+    use_fd = child_fds[fd];
     if (use_fd < 0) {
       if (fd >= 3)
         continue;
@@ -751,20 +906,21 @@ static int uv__spawn_set_posix_spawn_file_actions(
     if (err != 0)
       goto error;
 
-    /* Make sure the fd is marked as non-blocking (state shared between child
-     * and parent). */
-    uv__nonblock_fcntl(use_fd, 0);
+    /* Make sure standard descriptors are blocking (state shared between
+     * child and parent). Leave other inherited descriptors unchanged. */
+    if (fd <= 2)
+      uv__nonblock_fcntl(pipes[fd][1], 0);
   }
 
   /* Finally, close all the superfluous descriptors */
   for (fd = 0; fd < stdio_count; fd++) {
-    use_fd = pipes[fd][1];
+    use_fd = child_fds[fd];
     if (use_fd < stdio_count)
       continue;
 
     /* Check if we already closed this. */
     for (fd2 = 0; fd2 < fd; fd2++) {
-      if (pipes[fd2][1] == use_fd)
+      if (child_fds[fd2] == use_fd)
           break;
     }
     if (fd2 < fd)
@@ -776,11 +932,19 @@ static int uv__spawn_set_posix_spawn_file_actions(
       goto error;
   }
 
+  if (child_fds != child_fds_storage)
+    uv__free(child_fds);
   return 0;
 
 error:
+  if (child_fds != child_fds_storage)
+    uv__free(child_fds);
   (void) posix_spawn_file_actions_destroy(actions);
-  return err;
+  /* Apple's userland posix_spawn_file_actions_add* functions reject valid
+   * file descriptors >= OPEN_MAX (10240) before reaching the kernel, even
+   * when RLIMIT_NOFILE is raised higher. Fall back to fork()/exec() when a
+   * file action returns EBADF. */
+  return err == EBADF ? ENOSYS : err;
 }
 
 char* uv__spawn_find_path_in_env(char** env) {
@@ -812,7 +976,7 @@ static int uv__spawn_resolve_and_spawn(const uv_process_options_t* options,
   int seen_eacces;
 
   path = NULL;
-  err = -1;
+  err = ENOENT;
   seen_eacces = 0;
 
   /* Short circuit for erroneous case */
@@ -868,6 +1032,17 @@ static int uv__spawn_resolve_and_spawn(const uv_process_options_t* options,
     b[z - p] = '/';
     memcpy(b + (z - p) + (z > p), options->file, k + 1);
 
+    /* A failed posix_spawn() still creates a child, which is slow, so skip
+     * entries where the file plainly doesn't exist. Relative entries are
+     * resolved against options->cwd by the spawn itself, so only absolute
+     * ones can be checked from here. */
+    if (b[0] == '/' && access(b, F_OK) != 0 &&
+        (errno == ENOENT || errno == ENOTDIR)) {
+      err = errno;
+      p = z + 1;
+      continue;
+    }
+
     /* Try to spawn the new process file. If it fails with ENOENT, the
      * new process file is not in this PATH entry, continue with the next
      * PATH entry. */
@@ -903,6 +1078,10 @@ static int uv__spawn_and_init_child_posix_spawn(
   int err;
   posix_spawnattr_t attrs;
   posix_spawn_file_actions_t actions;
+#if defined(__CYGWIN__)
+  sigset_t chld_set;
+  sigset_t chld_old;
+#endif
 
   if (!posix_spawn_works)
     return UV_ENOSYS;
@@ -911,7 +1090,6 @@ static int uv__spawn_and_init_child_posix_spawn(
   if (err != 0)
     goto error;
 
-  /* This may mutate pipes. */
   err = uv__spawn_set_posix_spawn_file_actions(&actions,
                                                options,
                                                stdio_count,
@@ -927,10 +1105,26 @@ static int uv__spawn_and_init_child_posix_spawn(
   uv_rwlock_wrlock(&loop->cloexec_lock);
 #endif
 
+#if defined(__CYGWIN__)
+  /* Cygwin implements posix_spawn as fork plus a semaphore wait, and the
+   * child then overlays a native image. The fork path already blocks signals
+   * across fork. Do the same here so the SIGCHLD handler does not run inside
+   * that call. posix_spawn installs an empty mask on the child. */
+  sigemptyset(&chld_set);
+  sigaddset(&chld_set, SIGCHLD);
+  if (pthread_sigmask(SIG_BLOCK, &chld_set, &chld_old) != 0)
+    abort();
+#endif
+
   /* Try to spawn options->file resolving in the provided environment
    * if any. */
   err = uv__spawn_resolve_and_spawn(options, &attrs, &actions, pid);
   assert(err != ENOSYS);
+
+#if defined(__CYGWIN__)
+  if (pthread_sigmask(SIG_SETMASK, &chld_old, NULL) != 0)
+    abort();
+#endif
 
 #ifndef __APPLE__
   /* Release lock in parent process. */
@@ -1170,9 +1364,9 @@ int uv_spawn(uv_loop_t* loop,
    * with waitpid. */
   if (exec_errorno == 0) {
 #ifndef UV_USE_SIGCHLD
-    struct kevent event;
-    EV_SET(&event, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, 0);
-    if (kevent(loop->backend_fd, &event, 1, NULL, 0, NULL)) {
+    UV__KEVENT_S event;
+    UV__SET_EVENT(&event, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT);
+    if (UV__KEVENT(loop->backend_fd, &event, 1, NULL, 0, 0, NULL)) {
       if (errno != ESRCH)
         abort();
       /* Process already exited. Call waitpid on the next loop iteration. */
@@ -1208,16 +1402,19 @@ int uv_spawn(uv_loop_t* loop,
   return exec_errorno;
 
 error:
-  uv__queue_remove(&process->handle_queue);
   if (pipes != NULL) {
     for (i = 0; i < stdio_count; i++) {
       if (i < options->stdio_count)
         if (options->stdio[i].flags & (UV_INHERIT_FD | UV_INHERIT_STREAM))
           continue;
+      /* We own these fds, so failure to close one means it was already closed,
+       * and the fd number could by now belong to another thread. */
       if (pipes[i][0] != -1)
-        uv__close_nocheckstdio(pipes[i][0]);
+        if (uv__close_nocheckstdio(pipes[i][0]))
+          abort();
       if (pipes[i][1] != -1)
-        uv__close_nocheckstdio(pipes[i][1]);
+        if (uv__close_nocheckstdio(pipes[i][1]))
+          abort();
     }
 
     if (pipes != pipes_storage)

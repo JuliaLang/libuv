@@ -149,8 +149,6 @@ NTSTATUS uv__RtlUnicodeStringInit(
     return;                                                                 \
   }
 
-#define NSEC_PER_TICK 100
-#define TICKS_PER_SEC ((int64_t) 1e9 / NSEC_PER_TICK)
 static const int64_t WIN_TO_UNIX_TICK_OFFSET = 11644473600 * TICKS_PER_SEC;
 
 static void uv__filetime_to_timespec(uv_timespec_t *ts, int64_t filetime) {
@@ -199,6 +197,11 @@ static void fs__stat_assign_statbuf_null(uv_stat_t* statbuf);
 static void fs__stat_assign_statbuf(uv_stat_t* statbuf,
                                     FILE_STAT_BASIC_INFORMATION stat_info,
                                     int do_lstat);
+
+
+void uv__fs_cleanup(void) {
+  uv__fd_hash_cleanup();
+}
 
 
 void uv__fs_init(void) {
@@ -890,7 +893,7 @@ void fs__read(uv_fs_t* req) {
   bytes = 0;
   do {
     DWORD incremental_bytes;
-    DWORD to_read;
+    uv_buf_t* buf;
 
     if (offset != -1) {
       offset_.QuadPart = offset + bytes;
@@ -898,15 +901,15 @@ void fs__read(uv_fs_t* req) {
       overlapped.OffsetHigh = offset_.HighPart;
     }
 
-    to_read = req->fs.info.bufs[index].len;
-    if (to_read > UV__IO_MAX_BYTES)
-      to_read = UV__IO_MAX_BYTES;
+    buf = &req->fs.info.bufs[index];
     result = ReadFile(handle,
-                      req->fs.info.bufs[index].base,
-                      to_read,
+                      buf->base,
+                      buf->len,
                       &incremental_bytes,
                       overlapped_ptr);
     bytes += incremental_bytes;
+    if (incremental_bytes < buf->len)
+      break;  /* Short read, same as readv(). */
     ++index;
   } while (result && index < req->fs.info.nbufs);
 
@@ -3009,29 +3012,38 @@ static void fs__readlink(uv_fs_t* req) {
 static ssize_t fs__realpath_handle(HANDLE handle, char** realpath_ptr) {
   int r;
   DWORD w_realpath_len;
-  WCHAR* w_realpath_ptr = NULL;
+  DWORD w_realpath_size;
+  WCHAR* w_realpath_ptr;
   WCHAR* w_realpath_buf;
 
-  w_realpath_len = GetFinalPathNameByHandleW(handle, NULL, 0, VOLUME_NAME_DOS);
-  if (w_realpath_len == 0) {
-    return -1;
-  }
+  /* GetFinalPathNameByHandleW returns the length of the path when it fits in
+   * the buffer, and otherwise the buffer size it needs. The path can get
+   * longer between two calls (for example, if the file is renamed), so keep
+   * growing the buffer until the path fits. */
+  w_realpath_buf = NULL;
+  w_realpath_size = 0;
+  for (;;) {
+    w_realpath_len = GetFinalPathNameByHandleW(
+        handle, w_realpath_buf, w_realpath_size, VOLUME_NAME_DOS);
+    if (w_realpath_len == 0) {
+      /* uv__free can change the last error. */
+      DWORD error = GetLastError();
+      uv__free(w_realpath_buf);
+      SetLastError(error);
+      return -1;
+    }
+    if (w_realpath_len < w_realpath_size)
+      break;
 
-  w_realpath_buf = uv__malloc((w_realpath_len + 1) * sizeof(WCHAR));
-  if (w_realpath_buf == NULL) {
-    SetLastError(ERROR_OUTOFMEMORY);
-    return -1;
+    uv__free(w_realpath_buf);
+    w_realpath_size = w_realpath_len;
+    w_realpath_buf = uv__malloc(w_realpath_size * sizeof(WCHAR));
+    if (w_realpath_buf == NULL) {
+      SetLastError(ERROR_OUTOFMEMORY);
+      return -1;
+    }
   }
   w_realpath_ptr = w_realpath_buf;
-
-  if (GetFinalPathNameByHandleW(handle,
-                                w_realpath_ptr,
-                                w_realpath_len,
-                                VOLUME_NAME_DOS) == 0) {
-    uv__free(w_realpath_buf);
-    SetLastError(ERROR_INVALID_HANDLE);
-    return -1;
-  }
 
   /* convert UNC path to long path */
   if (wcsncmp(w_realpath_ptr,
@@ -3147,6 +3159,7 @@ static void fs__statfs(uv_fs_t* req) {
   stat_fs->f_bavail = info.CallerAvailableAllocationUnits.QuadPart;
   stat_fs->f_files = 0;
   stat_fs->f_ffree = 0;
+  memset(stat_fs->f_spare, 0, sizeof(stat_fs->f_spare));
   req->ptr = stat_fs;
   req->flags |= UV_FS_FREE_PTR;
   SET_REQ_RESULT(req, 0);
@@ -3286,6 +3299,9 @@ int uv_fs_read(uv_loop_t* loop,
                unsigned int nbufs,
                int64_t offset,
                uv_fs_cb cb) {
+  unsigned int i;
+  unsigned int remaining;
+
   INIT(UV_FS_READ);
 
   if (bufs == NULL || nbufs == 0) {
@@ -3295,7 +3311,6 @@ int uv_fs_read(uv_loop_t* loop,
 
   req->file.hFile = handle;
 
-  req->fs.info.nbufs = nbufs;
   req->fs.info.bufs = req->fs.info.bufsml;
   if (nbufs > ARRAY_SIZE(req->fs.info.bufsml))
     req->fs.info.bufs = uv__malloc(nbufs * sizeof(*bufs));
@@ -3305,8 +3320,17 @@ int uv_fs_read(uv_loop_t* loop,
     return UV_ENOMEM;
   }
 
-  memcpy(req->fs.info.bufs, bufs, nbufs * sizeof(*bufs));
-
+  /* Bound the whole read, including file-mapped reads, so the byte
+   * count fits in the synchronous return value. Only trim our copy.
+   */
+  remaining = UV__IO_MAX_BYTES;
+  for (i = 0; i < nbufs && remaining > 0; i++) {
+    req->fs.info.bufs[i] = bufs[i];
+    if (bufs[i].len > remaining)
+      req->fs.info.bufs[i].len = remaining;
+    remaining -= req->fs.info.bufs[i].len;
+  }
+  req->fs.info.nbufs = i;
   req->fs.info.offset = offset;
   POST;
 }

@@ -344,6 +344,17 @@ API
     available space. Other platforms will return `UV_ENOMEM` if they cannot
     allocate enough space to duplicate the contents of `title`.
 
+    .. note::
+        On macOS, this function registers the process with LaunchServices to
+        update its display name in Activity Monitor. Applications that start
+        many short-lived processes can avoid this overhead by setting
+        ``UV_PROCESS_TITLE_USE_LAUNCH_SERVICES=0`` in the environment before
+        calling :c:func:`uv_setup_args`. The setting is captured by
+        :c:func:`uv_setup_args`; later environment changes have no effect.
+        Only the exact value ``0`` disables LaunchServices updates. Process
+        title readback, the title reported by ``ps``, and thread naming are
+        unaffected, but the Activity Monitor display name is no longer updated.
+
     .. versionchanged:: 1.18.1 now thread-safe on all supported platforms.
 
     .. versionchanged:: 1.39.0 now returns an error if `uv_setup_args` is needed
@@ -657,24 +668,26 @@ API
     for this value to be less than or greater than :c:func:`uv_get_total_memory`.
 
     .. note::
-        This function currently only returns a non-zero value on Linux, based
-        on cgroups if it is present, and on z/OS based on RLIMIT_MEMLIMIT.
+        On Linux this function checks cgroup memory limits. On z/OS it
+        checks ``RLIMIT_MEMLIMIT``.
 
     .. versionadded:: 1.29.0
 
+    .. versionchanged:: 1.52.1
+        On Unix, finite soft ``RLIMIT_AS`` and ``RLIMIT_DATA`` limits are
+        taken into account where supported.
+
 .. c:function:: uint64_t uv_get_available_memory(void)
 
-    Gets the amount of free memory that is still available to the process (in bytes).
-    This differs from :c:func:`uv_get_free_memory` in that it takes into account any
-    limits imposed by the OS. If there is no such constraint, or the constraint
-    is unknown, the amount returned will be identical to :c:func:`uv_get_free_memory`.
-
-    .. note::
-        This function currently only returns a value that is different from
-        what :c:func:`uv_get_free_memory` reports on Linux, based
-        on cgroups if it is present.
+    Gets the amount of memory available to the process (in bytes). Linux
+    accounts for cgroup memory limits. On Darwin this estimate includes free,
+    inactive and purgeable pages. Other platforms currently report the same
+    value as :c:func:`uv_get_free_memory`.
 
     .. versionadded:: 1.45.0
+
+    .. versionchanged:: 1.52.0
+        The Darwin estimate previously included only free pages.
 
 .. c:function:: uint64_t uv_hrtime(void)
 
@@ -906,15 +919,16 @@ API
 
     .. versionadded:: 1.34.0
 
-.. code-block:: c
-    #include <uv.h>
-    #include <stdio.h>
-    int main() {
-        printf("Sleeping for 1 second...\n");
-        uv_sleep(1000);
-        printf("Awake!\n");
-        return 0;
-    }
+    .. code-block:: c
+
+        #include <uv.h>
+        #include <stdio.h>
+        int main() {
+            printf("Sleeping for 1 second...\n");
+            uv_sleep(1000);
+            printf("Awake!\n");
+            return 0;
+        }
 
 String manipulation functions
 -----------------------------

@@ -104,9 +104,10 @@ int uv_timer_again(uv_timer_t* handle) {
   if (handle->timer_cb == NULL || handle->repeat == 0)
     return UV_EINVAL;
 
-  uv_timer_start(handle, handle->timer_cb, handle->repeat, handle->repeat);
-
-  return 0;
+  return uv_timer_start(handle,
+                        handle->timer_cb,
+                        handle->repeat,
+                        handle->repeat);
 }
 
 
@@ -173,7 +174,6 @@ void uv__run_timers(uv_loop_t* loop) {
   while (!uv__queue_empty(&ready_queue)) {
     queue_node = uv__queue_head(&ready_queue);
     uv__queue_remove(queue_node);
-    uv__queue_init(queue_node);
     handle = container_of(queue_node, uv_timer_t, node.queue);
 
     uv_timer_again(handle);

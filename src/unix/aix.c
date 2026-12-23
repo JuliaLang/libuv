@@ -160,7 +160,6 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
   while (!uv__queue_empty(&loop->watcher_queue)) {
     q = uv__queue_head(&loop->watcher_queue);
     uv__queue_remove(q);
-    uv__queue_init(q);
 
     w = uv__queue_data(q, uv__io_t, watcher_queue);
     assert(w->pevents != 0);
@@ -802,7 +801,7 @@ int uv_fs_event_start(uv_fs_event_t* handle,
 
   uv__io_start(handle->loop, &handle->event_watcher, POLLIN);
 
-  /* AHAFS wants someone to poll for it to start mointoring.
+  /* AHAFS wants someone to poll for it to start monitoring.
    *  so kick-start it so that we don't miss an event in the
    *  eventuality of an event that occurs in the current loop. */
   do {

@@ -387,6 +387,8 @@ unsigned uv__kernel_version(void) {
   }
 
 calculate_version:
+  if (patch > 255)
+    patch = 255;
   version = major * 65536 + minor * 256 + patch;
   atomic_store_explicit(&cached_version, version, memory_order_relaxed);
 
@@ -839,7 +841,7 @@ static struct uv__io_uring_sqe* uv__iou_get_sqe(struct uv__iou* iou,
   tail = *iou->sqtail;
   mask = iou->sqmask;
 
-  if ((head & mask) == ((tail + 1) & mask))
+  if (tail - head == mask + 1)
     return NULL;  /* No room in ring buffer. TODO(bnoordhuis) maybe flush it? */
 
   slot = tail & mask;
@@ -868,6 +870,9 @@ static void uv__iou_submit(struct uv__iou* iou) {
                         *iou->sqtail + 1,
                         memory_order_release);
 
+  /* Order tail store before sqflags load to avoid missing NEED_WAKEUP. */
+  atomic_thread_fence(memory_order_seq_cst);
+
   flags = atomic_load_explicit((_Atomic uint32_t*) iou->sqflags,
                                memory_order_acquire);
 
@@ -881,7 +886,7 @@ static void uv__iou_submit(struct uv__iou* iou) {
 int uv__iou_fs_close(uv_loop_t* loop, uv_fs_t* req) {
   struct uv__io_uring_sqe* sqe;
   struct uv__iou* iou;
-  int kv;
+  unsigned kv;
 
   kv = uv__kernel_version();
   /* Work around a poorly understood bug in older kernels where closing a file
@@ -898,7 +903,7 @@ int uv__iou_fs_close(uv_loop_t* loop, uv_fs_t* req) {
   if (kv < /* 5.15.90 */ 0x050F5A)
     return 0;
 
-  if (kv >= /* 5.16.0 */ 0x050A00 && kv < /* 6.1.0 */ 0x060100)
+  if (kv >= /* 5.16.0 */ 0x051000 && kv < /* 6.1.0 */ 0x060100)
     return 0;
 
 
@@ -1475,7 +1480,6 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
     q = uv__queue_head(&loop->watcher_queue);
     w = uv__queue_data(q, uv__io_t, watcher_queue);
     uv__queue_remove(q);
-    uv__queue_init(q);
 
     op = EPOLL_CTL_MOD;
     if (w->events == 0)
@@ -1538,11 +1542,14 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
       if (reset_timeout != 0) {
         timeout = user_timeout;
         reset_timeout = 0;
-      } else if (nfds == 0) {
-        return;
       }
-
-      /* Interrupted by a signal. Update timeout and poll again. */
+      /* nfds==-1: interrupted by a signal, update timeout and poll again.
+       *
+       * nfds== 0: no fds ready, poll again because there may still be
+       *           some time left before |timeout| expires. The kernel
+       *           sometimes uses a higher resolution clock than we do
+       *           and there can be a minute difference between the two.
+       */
       goto update_timeout;
     }
 
@@ -1798,7 +1805,7 @@ int uv_cpu_info(uv_cpu_info_t** ci, int* count) {
   };
   FILE* fp;
   const char* p;
-  int found;
+  int err;
   int n;
   unsigned i;
   unsigned cpu;
@@ -1827,12 +1834,16 @@ int uv_cpu_info(uv_cpu_info_t** ci, int* count) {
 
   fp = uv__open_file("/proc/stat");
   if (fp == NULL) {
-    uv__free(cpus);
-    return UV__ERR(errno);
+    err = UV__ERR(errno);
+    goto out;
   }
 
-  if (NULL == fgets(buf, sizeof(buf), fp))
-    abort();
+  /* It's been reported some containers map an empty file at /proc/stat... */
+  if (NULL == fgets(buf, sizeof(buf), fp)) {
+    err = UV_ENOENT;
+    fclose(fp);
+    goto out;
+  }
 
   for (;;) {
     memset(&t, 0, sizeof(t));
@@ -1895,11 +1906,12 @@ parts:
       n = (int) strcspn(p, "\n");
     }
 
-    found = 0;
-    for (model = models; !found && model < ARRAY_END(models); model++)
-      found = !strncmp(p, *model, strlen(*model));
+    /* Stop at this model's slot or at the first free slot. */
+    for (model = models; model < ARRAY_END(models); model++)
+      if (**model == '\0' || !strncmp(p, *model, strlen(*model)))
+        break;
 
-    if (!found)
+    if (model == ARRAY_END(models))
       goto next;
 
     if (**model == '\0')
@@ -1947,10 +1959,9 @@ nocpuinfo:
   *ci = uv__malloc(size);
   *count = 0;
 
-  if (*ci == NULL) {
-    uv__free(cpus);
-    return UV_ENOMEM;
-  }
+  err = UV_ENOMEM;
+  if (*ci == NULL)
+    goto out;
 
   *count = n;
   p = memcpy(*ci + n, models, sizeof(models));
@@ -1978,9 +1989,10 @@ nocpuinfo:
     };
   }
 
+  err = 0;
+out:
   uv__free(cpus);
-
-  return 0;
+  return err;
 }
 
 
@@ -2179,7 +2191,7 @@ static char* uv__cgroup1_find_memory_controller(char buf[static 1024],
 
   /* Seek to the memory controller line. */
   p = strchr(buf, ':');
-  while (p != NULL && strncmp(p, ":memory:", 8)) {
+  while (p != NULL && strncmp(p, ":memory:/", 9)) {
     p = strchr(p, '\n');
     if (p != NULL)
       p = strchr(p, ':');
@@ -2201,26 +2213,30 @@ static void uv__get_cgroup1_memory_limits(char buf[static 1024], uint64_t* high,
   int n;
   uint64_t cgroup1_max;
 
+  /* cgroup v1 has no equivalent of cgroup v2's memory.high. Its
+   * memory.soft_limit_in_bytes is not a constraint on the cgroup: the kernel
+   * only uses it as a reclaim target when the whole host is under memory
+   * pressure and never throttles or OOM-kills the cgroup for exceeding it.
+   * It is also deprecated as of Linux 6.12. Only memory.limit_in_bytes is
+   * enforced, so that is the only limit we report.
+   */
+  *high = UINT64_MAX;
+
   /* Find out where the controller is mounted. */
   p = uv__cgroup1_find_memory_controller(buf, &n);
   if (p != NULL) {
     snprintf(filename, sizeof(filename),
-             "/sys/fs/cgroup/memory/%.*s/memory.soft_limit_in_bytes", n, p);
-    *high = uv__read_uint64(filename);
-
-    snprintf(filename, sizeof(filename),
              "/sys/fs/cgroup/memory/%.*s/memory.limit_in_bytes", n, p);
     *max = uv__read_uint64(filename);
 
-    /* If the controller wasn't mounted, the reads above will have failed,
+    /* If the controller wasn't mounted, the read above will have failed,
      * as indicated by uv__read_uint64 returning 0.
      */
-     if (*high != 0 && *max != 0)
-       goto update_limits;
+    if (*max != 0)
+      goto update_limits;
   }
 
-  /* Fall back to the limits of the global memory controller. */
-  *high = uv__read_uint64("/sys/fs/cgroup/memory/memory.soft_limit_in_bytes");
+  /* Fall back to the limit of the global memory controller. */
   *max = uv__read_uint64("/sys/fs/cgroup/memory/memory.limit_in_bytes");
 
   /* uv__read_uint64 detects cgroup2's "max", so we need to separately detect
@@ -2228,8 +2244,6 @@ static void uv__get_cgroup1_memory_limits(char buf[static 1024], uint64_t* high,
    */
 update_limits:
   cgroup1_max = LONG_MAX & ~(sysconf(_SC_PAGESIZE) - 1);
-  if (*high == cgroup1_max)
-    *high = UINT64_MAX;
   if (*max == cgroup1_max)
     *max = UINT64_MAX;
 }
@@ -2362,9 +2376,9 @@ static int uv__get_cgroupv2_constrained_cpu(const char* cgroup,
   char buf[1024];
   char path[256];
   char full_path[sizeof(path) + sizeof("/cpu.max")];
-  char quota_buf[16];
   char* last_slash;
   int cgroup_size;
+  long long cur_quota;
   long long limit;
   long long min_quota;
   long long period;
@@ -2405,26 +2419,26 @@ static int uv__get_cgroupv2_constrained_cpu(const char* cgroup,
     snprintf(full_path, sizeof(full_path), "%s/cpu.max", path);
 
     /* Silently ignore and continue if the file does not exist */
-    if (uv__slurp(full_path, quota_buf, sizeof(quota_buf)) < 0)
+    if (uv__slurp(full_path, buf, sizeof(buf)) < 0)
       goto next;
 
     /* No limit, move on */
-    if (strncmp(quota_buf, "max", 3) == 0)
+    if (strncmp(buf, "max", 3) == 0)
       goto next;
 
     /* Read cpu.max */
-    if (sscanf(quota_buf, "%lld %lld", &limit, &period) != 2)
+    if (sscanf(buf, "%lld %lld", &limit, &period) != 2)
       goto next;
 
     /* Can't divide by 0 */
     if (period == 0)
       goto next;
 
-    *quota = limit / period;
-    if (*quota == 0)
-        *quota = 1;
-    if (*quota < min_quota)
-      min_quota = *quota;
+    cur_quota = limit / period;
+    if (cur_quota == 0)
+      cur_quota = 1;
+    if (cur_quota < min_quota)
+      min_quota = cur_quota;
 
 next:
     /* Move up one level in the cgroup hierarchy by trimming the last path.
@@ -2435,6 +2449,9 @@ next:
       break;
     *last_slash = '\0';
   }
+
+  if (min_quota != LLONG_MAX)
+    *quota = min_quota;
 
   return 0;
 }

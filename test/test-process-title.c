@@ -23,6 +23,10 @@
 #include "task.h"
 #include <string.h>
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
 
 static void set_title(const char* title) {
   char buffer[512];
